@@ -1,0 +1,8 @@
+# FOSE's source (see BUILDING.md) and the game's own files: not ours to publish
+extern/
+plugin/build/
+esp_build/
+menus_build/
+menus_build_classic/
+dist/
+__pycache__/

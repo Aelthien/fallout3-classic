@@ -1,0 +1,4122 @@
+#include <functional>
+// isometric.dll - FOSE plugin entry, log, main-thread tick and console autoexec.
+#include <windows.h>
+#include <tlhelp32.h>
+#include "fose/PluginAPI.h"
+#include "fose/GameAPI.h"
+#include "fose/GameInterface.h"
+#include "fose/GameMenus.h"
+#include "fose/GameObjects.h"
+#include "fose/GameExtraData.h"
+#include "fose/GameSettings.h"
+#include "fose_common/SafeWrite.h"
+#include <algorithm>
+#include <cstdarg>
+#include <string>
+#include <map>
+#include <intrin.h>
+#include <d3d9.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")	// timeBeginPeriod: the frame cap's Sleep(1) is 1 ms, not 15
+#include "watch.h"
+#include "iso.h"
+#include "nav.h"
+#include "zoom.h"
+
+static const UInt32 kPluginVersion = 1;
+static const UINT_PTR kTimerId = 0x150;
+
+std::string g_gameDir;	// the game folder, ending in a backslash
+static FILE* g_log = nullptr;
+static WNDPROC g_oldWndProc = nullptr;
+static bool g_keepActive = false;	// tests only ("!keepactive"): hide focus loss from the game
+
+void Log(const char* fmt, ...)
+{
+	if (!g_log) return;
+	fprintf(g_log, "[%8lu] ", GetTickCount());
+	va_list args;
+	va_start(args, fmt);
+	vfprintf(g_log, fmt, args);
+	va_end(args);
+	fputc('\n', g_log);
+	fflush(g_log);
+}
+
+// ---- engine calls FOSE 1.3b2 does not provide (exe 1.7.0.3, Anniversary-patched) ----
+// Each address was read from the exe on 2026-11-17; the comment says where.
+
+// The engine's own menu test, called by the MenuMode script command (its eval at 0x0050EE80).
+// FOSE's InterfaceManager::IsMenuVisible reads a table address that is wrong on this exe.
+bool MenuVisible(UInt32 menuType)
+{
+	return ((bool (__cdecl*)(UInt32, UInt32))0x0061AC60)(menuType, 0);
+}
+
+// Runs one line exactly as the console does for a typed line (sequence at 0x0062C783 in the
+// console key handler 0x0062B620): temp Script, SetText, CompileAndRun in console mode.
+// onRef: the reference the line runs on (as if selected in the console); null = the console's own selection.
+// True while any menu, the console or dialogue has the screen (address from Fallout3-FLOW's notes).
+bool MenuMode()
+{
+	// The face editor (Pinkerton's surgery, ShowRaceMenu) is not menu mode to the game: the mode's pointer
+	// stayed and the left button was blocked over it (2026-12-03).
+	return ((bool (__cdecl*)())0x00619160)() || MenuVisible(kMenuType_RaceSex);
+}
+
+// The one-line status display. Slot 0 is combat, slot 1 is exploring; combat wins when both have text.
+// shortcut: shown in the window title bar until the mod has a real HUD (Phase 5).
+static std::string g_hudText[2], g_hudShown;
+void HudText(int slot, const char* text)
+{
+	g_hudText[slot] = text;
+}
+
+void RunConsoleLine(const char* line, void* onRef)
+{
+	typedef void (__thiscall* ScriptFn)(void* script);
+	typedef void (__thiscall* SetTextFn)(void* script, const char* text);
+	typedef void (__thiscall* RunFn)(void* script, void* context, UInt32 mode, void* onRef);
+
+	void* console = ConsoleManager::GetSingleton();
+	void* selectedRef = onRef ? onRef : *(void**)((UInt8*)InterfaceManager::GetSingleton() + 0xF0);
+	__declspec(align(16)) UInt8 script[0x200] = {};	// larger than the engine's Script object
+
+	((ScriptFn)0x00517010)(script);							// Script::Script
+	((ScriptFn)0x004553B0)(script);							// mark as temporary form
+	((SetTextFn)0x00517450)(script, line);
+	((RunFn)0x00518D30)(script, *(void**)console, 1, selectedRef);	// 1 = console compiler
+	((ScriptFn)0x00519960)(script);							// Script::~Script
+}
+
+// ---- world camera (layout read from the BSSceneGraph constructor at 0x00AAF1A0) ----
+// SceneGraph: NiNode, then NiCamera* at +0xAC, field of view at +0xBC. Global set at 0x006E9C51.
+// NiAVObject: name +0x08, parent +0x18, local transform +0x34, world transform +0x68
+// (each: 3x3 rotation, position, scale). NiCamera frustum +0xDC (l, r, t, b, near, far, ortho).
+static UInt8* WorldCamera()
+{
+	UInt8* sceneGraph = *(UInt8**)0x0107A224;
+	return sceneGraph ? *(UInt8**)(sceneGraph + 0xAC) : nullptr;
+}
+
+static void LogTransform(const char* what, const UInt8* object, UInt32 offset)
+{
+	const float* t = (const float*)(object + offset);
+	Log("  %s '%s': rot [%.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f] pos (%.0f %.0f %.0f) scale %.2f",
+		what, *(const char**)(object + 8) ? *(const char**)(object + 8) : "",
+		t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12]);
+}
+
+// ---- isometric camera (spike S1) ----------------------------------------------
+// The engine's camera update (0x0077D670) writes the camera node's local position and
+// rotation, then calls NiAVObject::Update on the node at 0x0077E538. That call is redirected
+// here, so the override lands after the engine's values and before they are propagated.
+bool g_iso = false;
+static float g_isoYaw = 45, g_isoPitch = 30, g_isoDistance = 1500;	// degrees, degrees, game units
+static const float kTargetHeight = 90;	// aim at the player's chest, not the feet
+
+static float g_isoBaseWidth = 0;	// base game units across the screen for the current cell
+static float g_zoomFactor = 1.0f, g_zoomTarget = 1.0f;	// slight smooth zoom multiplier
+static float g_isoOrthoWidth = 0;	// game units across the screen; 0 = keep the engine's perspective
+HWND g_hwnd = nullptr;
+static bool g_cursorWanted = false;
+
+// The mod's own pointers (tools/build_menus.py draws them): an arrow, and a red reticle while the
+// pointer is on an enemy in a fight, as Fallout 1 changed its pointer to aim. Loaded once, about a 27th
+// of the window's height (40 at 1080), from 128 x 128 pictures; Windows' arrow if a file is missing.
+static HCURSOR OwnCursor()
+{
+	static HCURSOR arrow = nullptr, target = nullptr;
+	static bool loaded = false;
+	RECT client;
+	if (!loaded && GetClientRect(g_hwnd, &client) && client.bottom > 0)
+	{
+		loaded = true;
+		int size = (std::max)(32L, client.bottom / 27);
+		std::string folder = g_gameDir + "Data\\textures\\interface\\isometric\\";
+		arrow = (HCURSOR)LoadImageA(nullptr, (folder + "arrow.cur").c_str(), IMAGE_CURSOR, size, size, LR_LOADFROMFILE);
+		target = (HCURSOR)LoadImageA(nullptr, (folder + "target.cur").c_str(), IMAGE_CURSOR, size, size, LR_LOADFROMFILE);
+		Log("cursor: own pointers %s, %d pixels", arrow && target ? "loaded" : "NOT found", size);
+	}
+	HCURSOR own = g_iso && CombatPointedAt() && target ? target : arrow;
+	return own ? own : LoadCursor(nullptr, IDC_ARROW);
+}
+
+// ---- mouse pick, path finding and walking ---------------------------------------
+// With a parallel projection every pixel is a ray with the camera's direction, starting at
+// camera position + right * x + up * y. The ground pick is where that ray meets a horizontal
+// plane at the player's feet, or better, where it meets the collision world (PickSurface).
+static bool g_wantForward = false;	// read by Tick, which holds or releases the Forward key
+static const float kArriveDistance = 45;
+static const float kUseDistance = 190;	// close enough to activate something (the game's own reach is about 150 from the eyes)
+
+// The game's navmeshes, straight from its memory. Layout found with "!navdump" (2026-11-18):
+// cell +0x60 -> array object { vtable, NavMesh** data, count }; NavMesh +0x2C vertices (3 floats
+// each), +0x30 their count, +0x3C triangles (16 bytes each, see nav.h), +0x40 their count, +0x4C links
+// to neighbouring meshes (12 bytes each: 0, pointer to an info record that starts with that mesh's
+// form id, triangle there), +0x50 their count. A triangle
+// whose flags have bit 0, 1 or 2 set has, for that edge, an index into the links instead of a
+// neighbour triangle.
+static bool ReadMesh(UInt8* mesh, NavMeshView* view)
+{
+	if (!mesh || IsBadReadPtr(mesh, 0x54)) return false;
+	*view = { *(const float**)(mesh + 0x2C), *(UInt32*)(mesh + 0x30), *(const NavTri**)(mesh + 0x3C), *(UInt32*)(mesh + 0x40) };
+	return view->verts && view->tris && view->numVerts <= 65535 && view->numTris <= 32767
+		&& !IsBadReadPtr(view->verts, view->numVerts * 12) && !IsBadReadPtr(view->tris, view->numTris * 16);
+}
+
+// The mesh under the player and the meshes linked to it, a few links out, copied into one mesh so a
+// route can cross from one to the next (outdoors every cell has its own, Megaton several).
+// shortcut: at most 64 meshes around the player; a goal further away ends at the nearest edge. Was 16: The Pitt's
+// Steelyard has eleven small ones in one cell, and the yard next door, with the ingots, was never in (2026-11-25).
+static std::vector<float> g_navVerts;
+static std::vector<NavTri> g_navTris;
+
+// Every mesh of the player's cell and, outdoors, of the eight cells around it, the player's own first.
+static std::vector<UInt8*> CellMeshes()
+{
+	std::vector<UInt8*> meshes;
+	for (TESObjectCELL* c : ExploreCells())
+	{
+		UInt32* h = c ? *(UInt32**)((UInt8*)c + 0x60) : nullptr;
+		if (!h || IsBadReadPtr(h, 12) || !h[1] || h[2] > 64 || IsBadReadPtr((void*)h[1], h[2] * 4)) continue;
+		for (UInt32 i = 0; i < h[2]; ++i)
+			if (UInt8* m = ((UInt8**)h[1])[i]) meshes.push_back(m);
+	}
+	return meshes;
+}
+
+std::vector<NavMeshView> LoadedNavMeshes()
+{
+	std::vector<NavMeshView> views;
+	NavMeshView v;
+	for (UInt8* m : CellMeshes())
+		if (ReadMesh(m, &v)) views.push_back(v);
+	return views;
+}
+
+static bool PlayerNavMesh(PlayerCharacter* player, NavMeshView* out, bool* offMapOut = nullptr)
+{
+	std::vector<UInt8*> candidates = CellMeshes();
+	std::vector<UInt8*> meshes;
+	NavMeshView view;
+	for (size_t i = 0; i < candidates.size() && meshes.empty(); ++i)
+		if (ReadMesh(candidates[i], &view) && NavFindTriangle(view, player->posX, player->posY, player->posZ, false) >= 0)
+			meshes.push_back(candidates[i]);
+	// Standing off the map (Anchorage's cliffs: the simulation sets the player down beside a small mesh,
+	// and every walk there went in a straight line into a rock, 2026-11-25): the mesh with a triangle
+	// nearest the feet, within 1000; the route starts from that triangle.
+	float bestApart = 1000;
+	bool offMap = meshes.empty();
+	for (size_t i = 0; i < candidates.size() && offMap; ++i)
+	{
+		if (!ReadMesh(candidates[i], &view)) continue;
+		int t = NavFindTriangle(view, player->posX, player->posY, player->posZ, true);
+		if (t < 0) continue;
+		const NavTri& tri = view.tris[t];
+		float c[3] = { 0, 0, 0 };
+		for (int k = 0; k < 3; ++k) for (int d = 0; d < 3; ++d) c[d] += view.verts[tri.v[k] * 3 + d] / 3;
+		float apart = sqrtf((c[0] - player->posX) * (c[0] - player->posX) + (c[1] - player->posY) * (c[1] - player->posY) + (c[2] - player->posZ) * (c[2] - player->posZ));
+		if (apart < bestApart) { bestApart = apart; meshes.assign(1, candidates[i]); }
+	}
+	if (meshes.empty()) return false;
+	if (offMapOut) *offMapOut = offMap;
+	void* meshVtable = *(void**)meshes[0];
+	// The others too, whether or not a link leads to them: Anchorage's cliffs start on a 12-triangle
+	// island with no edge leading out (2026-11-25). Edges lying on each other are joined below
+	// (NavStitch); a mesh that meets none stays apart, as before.
+	UInt32 vertsIn = 0, trisIn = 0;
+	for (UInt8* m : candidates)
+	{
+		NavMeshView v;
+		if (meshes.size() >= 64 || std::find(meshes.begin(), meshes.end(), m) != meshes.end() || IsBadReadPtr(m, 4) || *(void**)m != meshVtable || !ReadMesh(m, &v)) continue;
+		if (vertsIn + v.numVerts + 20000 >= 65535 || trisIn + v.numTris + 10000 >= 32767) continue;
+		vertsIn += v.numVerts; trisIn += v.numTris;
+		meshes.push_back(m);
+	}
+
+	struct Link { size_t tri; int edge; UInt8* mesh; UInt32 triThere; };
+	std::vector<Link> links;
+	std::vector<size_t> triBase;
+	g_navVerts.clear();
+	g_navTris.clear();
+	for (size_t m = 0; m < meshes.size(); ++m)	// grows while it runs: breadth first over the links
+	{
+		ReadMesh(meshes[m], &view);
+		size_t vertBase = g_navVerts.size() / 3;
+		triBase.push_back(g_navTris.size());
+		g_navVerts.insert(g_navVerts.end(), view.verts, view.verts + view.numVerts * 3);
+		const UInt32* linkData = *(const UInt32**)(meshes[m] + 0x4C);
+		UInt32 linkCount = *(UInt32*)(meshes[m] + 0x50);
+		if (!linkData || linkCount > 4096 || IsBadReadPtr(linkData, linkCount * 12)) linkCount = 0;
+		for (unsigned t = 0; t < view.numTris; ++t)
+		{
+			NavTri tri = view.tris[t];
+			for (int e = 0; e < 3; ++e)
+			{
+				tri.v[e] = (unsigned short)(tri.v[e] + vertBase);
+				if (tri.flags & (1u << e))
+				{
+					// An edge into another mesh: remembered, and pointed at its triangle once that mesh is in.
+					UInt32 k = (unsigned short)tri.edge[e];
+					UInt32* info = k < linkCount ? (UInt32*)linkData[k * 3 + 1] : nullptr;	// its first field is the mesh's form id
+					UInt8* other = info && !IsBadReadPtr(info, 4) ? (UInt8*)LookupFormByID(*info) : nullptr;
+					tri.edge[e] = -1;
+					if (!other || IsBadReadPtr(other, 4) || *(void**)other != meshVtable) continue;
+					links.push_back({ g_navTris.size(), e, other, linkData[k * 3 + 2] & 0xFFFF });
+					NavMeshView next;
+					if (std::find(meshes.begin(), meshes.end(), other) == meshes.end() && meshes.size() < 64 && ReadMesh(other, &next)
+						&& g_navVerts.size() / 3 + next.numVerts + 20000 < 65535 && g_navTris.size() + next.numTris + 10000 < 32767)
+						meshes.push_back(other);
+				}
+				else if (tri.edge[e] >= 0) tri.edge[e] = (short)(tri.edge[e] + triBase[m]);
+			}
+			g_navTris.push_back(tri);
+		}
+	}
+	for (const Link& link : links)
+	{
+		size_t m = std::find(meshes.begin(), meshes.end(), link.mesh) - meshes.begin();
+		if (m >= triBase.size()) continue;	// that mesh was not taken in
+		size_t there = triBase[m] + link.triThere;
+		if (there < (m + 1 < triBase.size() ? triBase[m + 1] : g_navTris.size())) g_navTris[link.tri].edge[link.edge] = (short)there;
+	}
+	NavStitch(g_navVerts.data(), g_navTris);
+	*out = { g_navVerts.data(), (unsigned)(g_navVerts.size() / 3), g_navTris.data(), (unsigned)g_navTris.size() };
+	return true;
+}
+
+// Where the player is walking to. Set by a click; followed every frame until reached or given up.
+struct WalkGoal
+{
+	bool active;
+	float x, y, z;
+	TESObjectREFR* use;			// activate this on arrival; null = just walk there
+	std::vector<NavPoint> path;	// points still to walk to, in order; the last is the goal
+	size_t next;
+	DWORD lastProgress;			// last time the player got closer to its current way point
+	float bestDistance;
+	bool onMesh;				// false: no navmesh route, walking a straight line
+	int replans;				// times a new route was planned after getting stuck
+	bool atShape;				// the goal is the place clicked on the thing's shape, not its anchor (see UseGoal)
+	std::vector<NavPoint> avoid;	// way points the walker stuck at on this order: the next plan goes another way
+};
+static WalkGoal g_goal;
+static DWORD g_messageShownAt = 0;	// when a message box last came up (a door that answers with one is not tried again)
+
+static void ClearGoal() { g_goal.active = false; g_goal.use = nullptr; g_goal.path.clear(); }
+void WalkStop() { ClearGoal(); }	// combat.cpp: the player has walked up to the enemy it means to strike
+
+static void SetGoal(PlayerCharacter* player, float x, float y, float z, TESObjectREFR* use, bool replan = false)
+{
+	if (!replan) { g_goal.avoid.clear(); g_goal.atShape = false; }
+	g_goal.active = true;
+	g_goal.x = x; g_goal.y = y; g_goal.z = z;
+	g_goal.use = use;
+	g_goal.next = 0;
+	g_goal.replans = 0;
+	g_goal.lastProgress = GetTickCount();
+	g_goal.bestDistance = 1e30f;
+	NavMeshView mesh = {};
+	NavPoint start = { player->posX, player->posY, player->posZ }, end = { x, y, z };
+	bool offMap = false;
+	g_goal.onMesh = PlayerNavMesh(player, &mesh, &offMap) && NavFindPath(mesh, start, end, g_goal.path, &g_goal.avoid);
+	// The stuck way point was the only way through (a cave's neck in the AntAgonizer's lair, rubble in
+	// Grayditch, 2026-12-03): the same route again, side-stepping, not a straight line into the rock.
+	if (!g_goal.onMesh && replan && !g_goal.avoid.empty() && mesh.numTris)
+		g_goal.onMesh = NavFindPath(mesh, start, end, g_goal.path, nullptr);
+	// Off the map and the place clicked in plain sight: straight there, as a player steers where there is
+	// no map at all (Anchorage's cliff path, 3500 units with none). The route by the nearest mesh is for
+	// when the line is blocked. In sight = nothing in the collision world between at knee height.
+	if (g_goal.onMesh && offMap && player->parentCell && !replan)
+	{
+		float from[3] = { player->posX, player->posY, player->posZ + 45 }, to[3] = { x, y, z + 45 };
+		RayHit hit;
+		// Or the route by the mesh ends no nearer the place than the player stands now: on Anchorage's cliff
+		// path a click ahead, behind a rock, walked the player back to the island the route starts on.
+		bool nearer = !g_goal.path.empty() && hypotf(g_goal.path.back().x - x, g_goal.path.back().y - y) < hypotf(player->posX - x, player->posY - y) - 50;
+		if (!RayCast(player->parentCell, from, to, &hit) || !nearer) g_goal.onMesh = false;
+	}
+	if (!g_goal.onMesh)
+	{
+		g_goal.path.clear();
+		g_goal.path.push_back(end);
+	}
+	// The map ends before the point asked for (the Washington Monument's elevator has none, nor has many a
+	// corner indoors), and from where the route ends the point is in plain sight: walked to in a straight
+	// line from there. In sight = the collision world has nothing between the two at knee height.
+	// shortcut: a gap in the floor between the two is not looked for; test the ground along the line if anyone falls.
+	if (g_goal.onMesh && !g_goal.path.empty() && player->parentCell)
+	{
+		const NavPoint last = g_goal.path.back();
+		float from[3] = { last.x, last.y, last.z + 45 }, to[3] = { x, y, z + 45 };
+		RayHit hit;
+		bool blocked = RayCast(player->parentCell, from, to, &hit);
+		// What the line meets may be the thing to be used itself (a grate at the end of a pipe with no map
+		// in it: the place clicked is on the grate's own bars), or stand within reach of the place: then
+		// the walk goes up to 60 units short of it.
+		bool own = blocked && use && (hit.ref == use || hypotf(hit.pos[0] - x, hit.pos[1] - y) < kUseDistance * 0.8f);
+		if ((last.x - x) * (last.x - x) + (last.y - y) * (last.y - y) > 70 * 70 && fabsf(last.z - z) < 120 && (!blocked || own))
+		{
+			if (blocked)
+			{
+				// Met the thing itself: it may be all round the player (inside that pipe the line met the
+				// pipe at once), so the place clicked is the mark, 100 short of it. Else 60 short of what was met.
+				bool itself = hit.ref == use;
+				float tx = itself ? x : hit.pos[0], ty = itself ? y : hit.pos[1], back = itself ? 100.0f : 60.0f;
+				float dx = tx - last.x, dy = ty - last.y, length = hypotf(dx, dy);
+				float keep = length > back ? (length - back) / length : 0;
+				end.x = last.x + dx * keep; end.y = last.y + dy * keep;
+			}
+			g_goal.path.push_back(end);
+		}
+	}
+	// The route ends at the nearest walkable spot; the real target may be a little further (a door in a wall).
+	Log("walk: %s to (%.0f %.0f)%s%s, %d way point(s)", g_goal.onMesh ? "path" : "straight line", x, y,
+		use ? " to use " : "", use ? RefName(use) : "", (int)g_goal.path.size());
+	if (g_goal.onMesh) Log("walk:   map of %d triangle(s)", (int)mesh.numTris);
+}
+
+
+// Distance from (px, py) to the segment a-b, seen from above.
+static float SegmentDistance(float px, float py, float ax, float ay, float bx, float by)
+{
+	float vx = bx - ax, vy = by - ay;
+	float len2 = vx * vx + vy * vy;
+	float t = len2 > 0 ? ((px - ax) * vx + (py - ay) * vy) / len2 : 0;
+	t = t < 0 ? 0 : t > 1 ? 1 : t;
+	float dx = ax + vx * t - px, dy = ay + vy * t - py;
+	return sqrtf(dx * dx + dy * dy);
+}
+
+// A door on the next stretch of the route that is not open (state 3 closed, 2 opening, 4 closing),
+// or null. The game's navmesh runs through doors, so the walker opens them itself, and from a
+// distance: a door opened with the player standing against it shoved the player aside and left its
+// open leaf between the player and the doorway (Super-Duper Mart back room, 2026-11-18).
+static TESObjectREFR* DoorAhead(PlayerCharacter* player, int* state)
+{
+	for (auto it = player->parentCell->objectList.Begin(); !it.End(); ++it)
+	{
+		TESObjectREFR* ref = it.Get();
+		if (!ref || !ref->baseForm || ref->baseForm->typeID != kFormType_Door) continue;
+		if (ref->extraDataList.HasType(kExtraData_Teleport)) continue;	// a door to another cell is used only when clicked
+		// Not one switched off: Calvert Mansion's foyer has a locked door the game disables until the siege
+		// (not drawn, no collision), and every walk into the foyer "stopped at a locked door" (2026-11-25).
+		if ((ref->flags & 0x800) || Condition("GetDisabled", ref) != 0) continue;
+		float dx = ref->posX - player->posX, dy = ref->posY - player->posY;
+		if (dx * dx + dy * dy > 300 * 300 || fabsf(ref->posZ - player->posZ) > 150) continue;
+		// Not one behind the player: the route's first stretch starts at the player, so a door the player
+		// stands against was always "on the route". Leaving Raven Rock, the shut blast door at the player's
+		// back stopped every walk away from it (2026-11-25).
+		if (g_goal.next < g_goal.path.size() && dx * (g_goal.path[g_goal.next].x - player->posX) + dy * (g_goal.path[g_goal.next].y - player->posY) <= 0) continue;
+		// On the route: near the line player -> next way point -> the two after it.
+		float ax = player->posX, ay = player->posY;
+		bool onRoute = false;
+		for (size_t i = g_goal.next; i < g_goal.path.size() && i < g_goal.next + 3 && !onRoute; ++i)
+		{
+			onRoute = SegmentDistance(ref->posX, ref->posY, ax, ay, g_goal.path[i].x, g_goal.path[i].y) < 70;
+			ax = g_goal.path[i].x; ay = g_goal.path[i].y;
+		}
+		if (!onRoute) continue;
+		*state = (int)Condition("GetOpenState", ref);
+		if (*state >= 2 && *state <= 4) return ref;
+	}
+	return nullptr;
+}
+
+// The order "walk up to this and use it". To its anchor point as a rule. A thing whose drawn shape is far
+// from its anchor is walked up to where it was clicked: the Jefferson Memorial's pipe grates are a long
+// pipe anchored 250 units off and 1400 up, and the player stood under the anchor and used nothing
+// (2026-11-24).
+static void UseGoal(PlayerCharacter* player, TESObjectREFR* thing)
+{
+	float at[3] = { thing->posX, thing->posY, thing->posZ }, shape[3];
+	bool hit = ExploreHoverPoint(shape);
+	bool apart = hit && (hypotf(shape[0] - at[0], shape[1] - at[1]) > 250 || fabsf(shape[2] - at[2]) > 250);
+	// The point clicked is already in reach: used from where the player stands. Harold (Oasis) answers
+	// only from a patch in front of his face, and every walk to his anchor went round into the tree and
+	// off it ("Stand where I can see you", 2026-12-03).
+	apart = apart || (hit && hypotf(shape[0] - player->posX, shape[1] - player->posY) < kUseDistance);
+	// Harold is a person to the pick (no drawn point), 590 round: standing inside what is drawn of it is reach.
+	UInt8* node = SceneNode(thing);
+	float* b = node ? *(float**)(node + 0x20) : nullptr;
+	if (!apart && b && b[3] > kUseDistance && hypotf(b[0] - player->posX, b[1] - player->posY) < b[3])
+	{
+		shape[0] = player->posX; shape[1] = player->posY; shape[2] = player->posZ;
+		apart = true;
+	}
+	if (apart) memcpy(at, shape, sizeof at);
+	SetGoal(player, at[0], at[1], at[2], thing);
+	g_goal.atShape = apart;
+	if (apart) Log("walk:   to where it was clicked (%.0f %.0f %.0f): its anchor is at (%.0f %.0f %.0f)", at[0], at[1], at[2], thing->posX, thing->posY, thing->posZ);
+}
+
+// Plans the walk again with this shut door and the next way point left out; false when it is the thing
+// walked to, or three other ways have been tried already.
+static bool PlanAround(PlayerCharacter* player, TESObjectREFR* door, const char* what)
+{
+	if (g_goal.use == door || g_goal.replans >= 3 || g_goal.next >= g_goal.path.size()) return false;
+	int replans = g_goal.replans + 1;
+	g_goal.avoid.push_back(g_goal.path[g_goal.next]);
+	g_goal.avoid.push_back({ door->posX, door->posY, door->posZ });
+	Log("walk: %s (%08lX %s) across the way; planning again another way (%d)", what, door->refID, RefName(door), replans);
+	SetGoal(player, g_goal.x, g_goal.y, g_goal.z, g_goal.use, true);
+	g_goal.replans = replans;
+	return true;
+}
+
+// Steers the player along the goal's path. Called every frame while a goal is active.
+static void FollowGoal(PlayerCharacter* player)
+{
+	DWORD now = GetTickCount();
+	if (g_goal.use)
+	{
+		float dx = (g_goal.atShape ? g_goal.x : g_goal.use->posX) - player->posX, dy = (g_goal.atShape ? g_goal.y : g_goal.use->posY) - player->posY;
+		if (dx * dx + dy * dy < kUseDistance * kUseDistance)
+		{
+			ExploreUse(g_goal.use);
+			ClearGoal();
+			return;
+		}
+		// Someone who walks on is followed: Sally ran up and down the Engineering Core while "Speak to Sally"
+		// waited, and every walk up to her ended where she had been (Mothership Zeta, 2026-11-26).
+		UInt8 type = g_goal.use->baseForm ? g_goal.use->baseForm->typeID : 0;
+		static DWORD lastChase = 0;
+		if ((type == kFormType_NPC || type == kFormType_Creature) && !g_goal.atShape && now - lastChase > 1000
+			&& hypotf(g_goal.use->posX - g_goal.x, g_goal.use->posY - g_goal.y) > 150)
+		{
+			lastChase = now;
+			SetGoal(player, g_goal.use->posX, g_goal.use->posY, g_goal.use->posZ, g_goal.use);
+			return;
+		}
+	}
+	// Doors: open the one ahead from a distance, and stand still until it has swung open.
+	static DWORD lastDoorCheck = 0, lastDoorUse = 0;
+	static bool waitForDoor = false;
+	if (now - lastDoorCheck > 150)
+	{
+		lastDoorCheck = now;
+		int state = 0;
+		TESObjectREFR* door = DoorAhead(player, &state);
+		waitForDoor = door != nullptr;
+		// Locked, and the player has no key to it: with the key in the pocket the door is opened like any
+		// other (the walk stopped at the Overseer's office with his key just handed over, 2026-11-24).
+		ExtraLock* lock = door ? (ExtraLock*)door->extraDataList.GetByType(kExtraData_Lock) : nullptr;
+		bool haveKey = lock && lock->data && lock->data->key && Condition("GetItemCount", player, lock->data->key) > 0;
+		if (door && state == 3 && Condition("GetLocked", door) != 0 && !haveKey)
+		{
+			// Walk up to it and stop; clicking the door itself starts the lock picking as usual.
+			float dx = door->posX - player->posX, dy = door->posY - player->posY;
+			if (dx * dx + dy * dy < 170 * 170)
+			{
+				// Another way round first, when the door is only on the way (in Olney Powerworks one that wants a
+				// key stood across the planned route, with a way round down the hall, 2026-11-25).
+				if (PlanAround(player, door, "a locked door")) return;
+				Log("walk: stopped at a locked door (%08lX %s)", door->refID, RefName(door));
+				ClearGoal();
+				return;
+			}
+			waitForDoor = false;
+		}
+		else if (door && state == 3 && now - lastDoorUse > 2500)
+		{
+			// A door that does not open to the player's hand (Vault 101's secret doors: a switch opens them)
+			// is tried three times and then left: the walk stood at it for good, trying every 2.5 seconds.
+			static TESObjectREFR* tried = nullptr;
+			static int tries = 0;
+			tries = door == tried ? tries + 1 : 1;
+			// One that answered with a message box is done with: each try put "Room Must Be Pressurized" up
+			// again (Mothership Zeta's decompression chamber, 2026-11-26).
+			if (door == tried && g_messageShownAt > lastDoorUse) tries = 4;
+			tried = door;
+			// The thing clicked is just out of reach behind that door's wait (the switch beside the secret
+			// door in the vault door's hall, 207 away with 190 the reach): once the door has been tried
+			// and stayed shut, the thing is used from here.
+			if (tries >= 2 && g_goal.use && g_goal.use != door)
+			{
+				float ux = g_goal.use->posX - player->posX, uy = g_goal.use->posY - player->posY;
+				if (ux * ux + uy * uy < 320 * 320)
+				{
+					ExploreUse(g_goal.use);
+					tries = 0;
+					ClearGoal();
+					return;
+				}
+			}
+			if (tries > 3)
+			{
+				tries = 0;
+				// The same way round as for a locked door: the Hangar's force-field doors open only from a Control
+				// at the hall's far end, and every route ran into the first of them (Mothership Zeta, 2026-11-26).
+				if (PlanAround(player, door, "a door that does not open")) return;
+				Log("walk: the door ahead does not open");
+				HudLog("The door does not open.");
+				ClearGoal();
+				return;
+			}
+			Log("walk: opening the door ahead");
+			ExploreUse(door);
+			lastDoorUse = now;
+		}
+	}
+	if (waitForDoor)
+	{
+		g_goal.lastProgress = now;
+		return;
+	}
+	while (g_goal.next < g_goal.path.size())
+	{
+		const NavPoint& p = g_goal.path[g_goal.next];
+		bool last = g_goal.next + 1 == g_goal.path.size();
+		float dx = p.x - player->posX, dy = p.y - player->posY;
+		float distance = sqrtf(dx * dx + dy * dy);
+		if (distance < (last ? kArriveDistance : 30))
+		{
+			++g_goal.next;
+			g_goal.bestDistance = 1e30f;
+			g_goal.lastProgress = now;
+			continue;
+		}
+		if (distance < g_goal.bestDistance - 4) { g_goal.bestDistance = distance; g_goal.lastProgress = now; }
+		// Stuck: side-step for a moment (alternating sides), and give up after three seconds of no progress.
+		DWORD stalled = now - g_goal.lastProgress;
+		// Boxed in with no jump (Space ends turns): pushed onto the Rangers' junk on the Statesman Hotel roof,
+		// then into their sandbag fort, whose walls the map does not know (every route out ran into one, and
+		// the routes planned round them ended inside), 2026-12-03. Outside a fight, a way point this near is
+		// hopped onto, as Fallout's hexes never knew such pockets.
+		if (stalled > 3000 && distance < 120 && fabsf(p.z - player->posZ) < 80
+			&& CombatWalkBudget() < 0)
+		{
+			Log("walk: stuck %.0f from the next way point; a hop onto it at (%.0f %.0f %.0f)", distance, p.x, p.y, p.z);
+			char line[64];
+			sprintf_s(line, "player.SetPos x %.0f", p.x); RunConsoleLine(line);
+			sprintf_s(line, "player.SetPos y %.0f", p.y); RunConsoleLine(line);
+			sprintf_s(line, "player.SetPos z %.0f", p.z + 8); RunConsoleLine(line);
+			g_goal.lastProgress = now;
+			return;
+		}
+		if (stalled > 3000 && g_goal.replans < 3)
+		{
+			// Stuck (a corner the route cuts, someone in the way, a ledge the map calls walkable): a new
+			// route from here that does not go by this way point, three times at most. (It planned the
+			// same route again until 2026-11-24, and stood in a Springvale ruin under a way point 62 up.)
+			int replans = g_goal.replans + 1;
+			Log("walk: stuck %.0f units from the next way point; planning again another way (%d)", distance, replans);
+			Log("walk:   player (%.0f %.0f %.0f), way point %d of %d (%.0f %.0f %.0f)", player->posX, player->posY, player->posZ,
+				(int)g_goal.next, (int)g_goal.path.size(), p.x, p.y, p.z);
+			g_goal.avoid.push_back(p);
+			SetGoal(player, g_goal.x, g_goal.y, g_goal.z, g_goal.use, true);
+			g_goal.replans = replans;
+			return;
+		}
+		if (stalled > 3000)
+		{
+			Log("walk: gave up %.0f units from the next way point", distance);
+			Log("walk:   player (%.0f %.0f %.0f), way point %d of %d (%.0f %.0f %.0f)", player->posX, player->posY, player->posZ,
+				(int)g_goal.next, (int)g_goal.path.size(), p.x, p.y, p.z);
+			ClearGoal();
+			return;
+		}
+		float heading = atan2f(dx, dy);	// 0 = north (+Y), clockwise
+		if (stalled > 500) heading += ((stalled / 700) % 2 ? -1.22f : 1.22f);
+		player->rotZ = heading;
+		g_wantForward = true;
+		return;
+	}
+	Log("walk: arrived at (%.0f %.0f)", player->posX, player->posY);
+	// As near as the map goes and the thing just past a counter: used all the same (the Soil Stradivarius
+	// on its table behind the counter in Vault 92, 204 from the nearest floor, 2026-12-03). Farther than
+	// that it is dropped.
+	if (g_goal.use && hypotf(g_goal.use->posX - player->posX, g_goal.use->posY - player->posY) < 300) ExploreUse(g_goal.use);
+	ClearGoal();
+}
+
+extern float g_isoCutHeight;
+static bool g_fadeIndoors = true;	// ini [Camera] FadeIndoors
+
+static float g_cursorRay[6];	// the pointer's ray: origin, direction (debug "!drawn here")
+static void MouseWalk(PlayerCharacter* player, const float* camPos, const float* dir, const float* right, const float* up)
+{
+	g_wantForward = false;
+	// The right button's press, followed every frame so that a release outside a fight is not missed.
+	static bool rightWas = false;
+	bool rightDown = GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+	bool rightPressed = rightDown && !rightWas;
+	rightWas = rightDown;
+	if (g_isoOrthoWidth <= 0 || MenuMode())
+	{
+		ClearGoal();
+		return;
+	}
+	float budget = CombatWalkBudget();	// < 0: not in a fight
+	if (budget == 0) ClearGoal();		// in a fight and not allowed to move
+
+	// W, A, S, D walk up, left, down and right on the screen: the player turns that way and walks
+	// forward (Forward stays the game's; the others are switched off in IsoSetup). Not in a fight
+	// outside the player's turn.
+	if (budget != 0 && GetForegroundWindow() == g_hwnd)
+	{
+		auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) ? 1.0f : 0.0f; };
+		float across = held('D') - held('A'), upward = held('W') - held('S');
+		static float was[2] = { 0, 0 };	// for the log: a key change, with where the player is
+		if (across != was[0] || upward != was[1])
+		{
+			Log("keys: walk %+.0f %+.0f; player at (%.0f %.0f), view yaw %.0f", across, upward, player->posX, player->posY, g_isoYaw);
+			was[0] = across;
+			was[1] = upward;
+		}
+		if (across != 0 || upward != 0)
+		{
+			ClearGoal();
+			player->rotZ = g_isoYaw * 3.14159265f / 180 + atan2f(across, upward);	// screen up = the camera's heading
+			g_wantForward = true;
+			return;
+		}
+	}
+
+	POINT cursor;
+	RECT client;
+	bool haveCursor = GetForegroundWindow() == g_hwnd && GetCursorPos(&cursor) && ScreenToClient(g_hwnd, &cursor)
+		&& GetClientRect(g_hwnd, &client) && cursor.x >= 0 && cursor.y >= 0 && cursor.x < client.right && cursor.y < client.bottom;
+	if (haveCursor)
+	{
+		float halfWidth = g_isoOrthoWidth / 2;
+		float halfHeight = halfWidth * client.bottom / client.right;
+		float sx = (cursor.x * 2.0f / client.right - 1) * halfWidth;
+		float sy = (1 - cursor.y * 2.0f / client.bottom) * halfHeight;
+		float origin[3], hit[3];
+		for (int i = 0; i < 3; ++i) origin[i] = camPos[i] + right[i] * sx + up[i] * sy;
+		float t = (player->posZ - origin[2]) / dir[2];	// dir[2] is never 0: pitch is below horizontal
+		for (int i = 0; i < 3; ++i) hit[i] = origin[i] + dir[i] * t;
+		// The real surface when the collision world has one there (slopes, stairs, upper floors).
+		float cutZ = g_isoCutHeight > 0 ? player->posZ + g_isoCutHeight : 1e9f;
+		bool onSurface = PickSurface(player->parentCell, origin, dir, cutZ, hit);
+		// Where a walk order goes (PickWalkSurface, ray.cpp), worked out only for one: it picks the drawn scene.
+		float ground[3];
+		auto aim = [&]() { if (!onSurface || !PickWalkSurface(player->parentCell, origin, dir, cutZ, ground)) memcpy(ground, hit, sizeof ground); };
+		memcpy(g_cursorRay, origin, sizeof origin);	// for "!drawn here"
+		memcpy(g_cursorRay + 3, dir, 3 * sizeof(float));
+
+		bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+		static bool wasDown = false;
+		static DWORD lastPlan = 0;
+		static bool holdWalk = false;	// the press was a walk order on the ground: holding keeps walking at the cursor
+		bool pressed = down && !wasDown;
+		wasDown = down;
+		DWORD now = GetTickCount();
+		// A click on the bar or the aimed-shot panel is for them, not an order in the world.
+		if (HudMouse((float)cursor.x, (float)cursor.y, (float)client.bottom, pressed)
+			|| MinimapContains((float)cursor.x, (float)cursor.y, (float)client.right, (float)client.bottom)) down = pressed = false;
+		if (pressed)
+			Log("pick: cursor (%ld %ld) -> world (%.0f %.0f %.0f); player (%.0f %.0f %.0f)",
+				cursor.x, cursor.y, hit[0], hit[1], hit[2], player->posX, player->posY, player->posZ);
+
+		if (budget >= 0)
+		{
+			// In a fight a click is an attack order or a walk order, and only on the player's turn.
+			CombatHover(hit);
+			// A usable thing under the pointer, people left to the fight: a click walks up and uses it, the
+			// walk paid in action points as any walk. Anchorage's depot fight is fought round the fuel tanks
+			// it asks the player to blow up, and a click on one only walked (2026-11-25).
+			// shortcut: the use itself costs nothing; Fallout 1 charged action points for it.
+			TESObjectREFR* thing = ExploreHover(origin, dir, cutZ, onSurface ? hit : nullptr, true);
+			// Not a door to another place: Fallout 1 kept the player on the map until the fight was over. A click
+			// beside an alien on the Bridge's arrival pad used its teleporter, and the fight went back and forth
+			// between two cells (Mothership Zeta, 2026-12-03).
+			if (thing && thing->baseForm && thing->baseForm->typeID == kFormType_Door && thing->extraDataList.HasType(kExtraData_Teleport))
+			{
+				if (pressed) HudLog("You cannot leave during a fight.");
+				thing = nullptr;
+			}
+			// Right button: the aimed-shot panel for the enemy under the pointer (Fallout 1's called shot).
+			if (rightPressed && thing && CombatPointedAt() == nullptr) CombatShootThing(thing);	// a thing, no enemy: fire at it
+			else if (rightPressed) CombatAimToggle();
+			if (down && CombatClick(hit, pressed)) ClearGoal();
+			else if (pressed && thing) { UseGoal(player, thing); lastPlan = now; }
+			else if (pressed) { aim(); SetGoal(player, ground[0], ground[1], ground[2], nullptr); lastPlan = now; holdWalk = true; }
+		}
+		else
+		{
+			// Exploring: click a thing to walk up and use it, click or drag on the ground to walk there.
+			TESObjectREFR* hover = ExploreHover(origin, dir, cutZ, onSurface ? hit : nullptr);
+			if (rightPressed) Log("right: pointer (%ld %ld) over %08lX", cursor.x, cursor.y, hover ? hover->refID : 0);
+			// Right button on a character: attack it (asks once more first), as Fallout 1's attack cursor.
+			if (rightPressed && hover && hover->baseForm && (hover->baseForm->typeID == kFormType_NPC || hover->baseForm->typeID == kFormType_Creature))
+				CombatProvoke(hover);
+			else if (rightPressed && hover) CombatShootThing(hover);
+			// A nameless breakable thing (Warrington's electric boxes, moveable statics that blow): the first
+			// drawn under the pointer, as the game's own crosshair would take it (Tenpenny Tower, 2026-12-03).
+			else if (rightPressed)
+				for (const PickHit& h : PickDrawn(origin, dir, 12000))
+					if (h.ref && h.ref != player && h.ref->baseForm && h.ref->baseForm->typeID != kFormType_Static)	// walls between are cut or faded
+					{
+						if (h.ref->baseForm->typeID == kFormType_MoveableStatic) CombatShootThing(h.ref);
+						break;
+					}
+			if (pressed)
+			{
+				float keypad[3];
+				if (hover && ExploreKeypadKey(hover))
+				{
+					ExploreKeypadPlace(hover, keypad);
+					SetGoal(player, keypad[0], keypad[1], keypad[2] - 90, nullptr);	// walked up to; the keyboard presses its keys
+				}
+				else if (hover && ExploreTheft(hover))
+				{
+					// Someone's: the first click only says so, a second within three seconds takes it.
+					static UInt32 asked = 0;
+					static DWORD askedAt = 0;
+					if (asked == hover->refID && now - askedAt < 3000) { asked = 0; UseGoal(player, hover); }
+					else { asked = hover->refID; askedAt = now; HudLog((std::string(RefName(hover)) + " is not yours. Click again to steal it.").c_str()); }
+				}
+				else if (hover) UseGoal(player, hover);
+				else { aim(); SetGoal(player, ground[0], ground[1], ground[2], nullptr); holdWalk = true; }
+				lastPlan = now;
+			}
+		}
+		// Holding the button on the ground keeps re-aiming the walk at the cursor. Outside a fight also after
+		// a walk has ended (arrived, or given up at the foot of a stair): held, it stopped there for good, and
+		// the stairs took clicking about (user, 2026-12-16).
+		if (!down) holdWalk = false;
+		bool walking = g_goal.active && !g_goal.use;
+		if (down && !pressed && holdWalk && (walking || budget < 0) && now - lastPlan > 300)
+		{
+			aim();
+			lastPlan = now;
+			float dx = ground[0] - (walking ? g_goal.x : player->posX), dy = ground[1] - (walking ? g_goal.y : player->posY);
+			if (dx * dx + dy * dy > 80 * 80) SetGoal(player, ground[0], ground[1], ground[2], nullptr);
+		}
+	}
+	if (g_goal.active) FollowGoal(player);
+}
+
+static void ActionsFrame();	// S6 logger, defined with the actor code below
+static void HideLandLod(bool hide);	// below, by IsoOff
+extern float g_isoCutHeight, g_isoCamPos[3], g_isoCutZ;	// S5, defined with the ceiling cut below
+static float g_ghostFloorZ = -1e30f;	// a ghost's part below this (the player's feet) is drawn solid
+
+// Where a world point appears in the game window, for the parallel projection. Used by tests and,
+// later, by anything drawn over actors.
+bool WorldToScreen(const float p[3], POINT* out)
+{
+	RECT client;
+	if (!g_iso || g_isoOrthoWidth <= 0 || !GetClientRect(g_hwnd, &client)) return false;
+	const float deg = 3.14159265f / 180;
+	float sy = sinf(g_isoYaw * deg), cy = cosf(g_isoYaw * deg);
+	float sp = sinf(g_isoPitch * deg), cp = cosf(g_isoPitch * deg);
+	float right[3] = { cy, -sy, 0 }, up[3] = { sy * sp, cy * sp, cp };
+	float d[3] = { p[0] - g_isoCamPos[0], p[1] - g_isoCamPos[1], p[2] - g_isoCamPos[2] };
+	float halfWidth = g_isoOrthoWidth / 2, halfHeight = halfWidth * client.bottom / client.right;
+	float x = (d[0] * right[0] + d[1] * right[1]) / halfWidth;
+	float y = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / halfHeight;
+	out->x = (LONG)((x + 1) / 2 * client.right);
+	out->y = (LONG)((1 - y) / 2 * client.bottom);
+	return true;
+}
+
+// ---- rooms and portals -------------------------------------------------------------------------
+// Some interiors (Vault 101) are built from rooms joined by portals. Each frame the engine marks every
+// room culled (0x00436B40), then a function of the scene root (ShadowSceneNode, 0x00AE4660: room,
+// camera, ?, flag) opens the room it is handed, the one the camera is in, and what that room's portals
+// show. Handed no room, it opens none. The isometric camera stands far back and high, outside the
+// player's room (a box 376 high in the player's quarters), so the engine drew nothing of the world:
+// 0 draw calls (2026-11-23; found with tools/passes.sh, "!rooms" and "!watchroom"). So while the mode is
+// on that function is handed the room the player stands in, for the world camera.
+// Layouts: scene root 0x0116EFB8, +0x1E0 portal graph, +0x20 its room list of { next, ?, room }; room
+// +0xAC multibound, its +0x0C shape: cull result +0x08, and for a box (vtable 0x00DBEEF4) centre +0x0C
+// and half extents +0x18 (f3_decomp's BSMultiBoundAABB, and the engine's own code at the addresses above).
+// Calls f for every room of the scene: (room, its bound's shape). False from f ends the walk.
+template <typename F> static void EachRoom(F f)
+{
+	UInt8* scene = *(UInt8**)0x0116EFB8;
+	UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
+	int guard = 0;
+	for (UInt8** node = graph ? *(UInt8***)(graph + 0x20) : nullptr; node && guard < 500 && !IsBadReadPtr(node, 12); node = (UInt8**)node[0], ++guard)
+	{
+		UInt8* room = node[2];
+		UInt8* bound = room && !IsBadReadPtr(room, 0xD4) ? *(UInt8**)(room + 0xAC) : nullptr;
+		UInt8* shape = bound && !IsBadReadPtr(bound, 0x10) ? *(UInt8**)(bound + 0x0C) : nullptr;
+		if (shape && !IsBadReadPtr(shape, 0x24) && !f(room, shape)) return;
+	}
+}
+
+// The room to open for this camera: for the world camera while the mode is on, the one the player
+// stands in (when the player is in one); otherwise the engine's own answer.
+static void* __cdecl RoomForCamera(void* room, void* camera)
+{
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	if (!g_iso || !player || camera != WorldCamera()) return room;
+	// The close-up of a face (and the inventory's figure) is a camera that really stands where it looks
+	// from: the engine's own answer is right for it. Handed the player's room, with the speaker in the
+	// next one, the engine looked for him through a portal from the wrong side and drew nothing: Moriarty
+	// walks to his back room while he talks, and his window went black (2026-11-24).
+	float shot[3], axis[9];
+	if (TalkCamera(shot, axis, axis + 3, axis + 6)) return room;
+	// Occlusion planes are put in the world for an eye at street level: a plane in a building's floor says
+	// "nothing under me is seen from above". The isometric camera is above: under such a floor in Chevy
+	// Chase Lyons' Pride were not drawn at all, only their names on the bar (2026-11-24). Each occluder has
+	// a state at +0x40 that the engine sets to 0 every frame (0x00436B40) and this function reads: 0 = to
+	// be tested, 1 = in use, anything else = passed over (0x00AE4733). They are all marked passed over,
+	// the scene's (portal graph +0x08) and each room's (+0xC0), for this camera.
+	UInt8* scene = *(UInt8**)0x0116EFB8;
+	UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
+	auto passOver = [](UInt8** item)
+	{
+		for (int n = 0; item && n < 500 && !IsBadReadPtr(item, 12); item = (UInt8**)item[0], ++n)
+			if (item[2] && !IsBadWritePtr(item[2] + 0x40, 4)) *(UInt32*)(item[2] + 0x40) = 2;
+	};
+	if (graph && !IsBadReadPtr(graph, 0x30)) passOver(*(UInt8***)(graph + 0x08));
+	EachRoom([&](UInt8* candidate, UInt8*) { passOver(*(UInt8***)(candidate + 0xC0)); return true; });
+	// The room the player stands in, else the nearest (not the room the far camera is in). Handed none, the
+	// engine walks no portal, and what stands in the doorways between rooms (the pieces under each portal's
+	// "Portal Shared Geometry": a hall's floor, a wall's end) is drawn only for a portal it walked through:
+	// standing in a gap between the rooms' boxes, at Butch's mother's quarters, the halls around were black
+	// (2026-12-16, found with "!portals" and "!drawn at").
+	void* players = nullptr;
+	float nearest = 1e30f;
+	EachRoom([&](UInt8* candidate, UInt8* shape)
+	{
+		// shortcut: boxes only (every room seen so far is one); a room of another shape is never the answer.
+		const float* c = (const float*)(shape + 0x0C);
+		if (*(UInt32*)shape != 0x00DBEEF4) return true;
+		float away = 0;	// squared distance from the box; 0 inside
+		for (int i = 0; i < 3; ++i)
+		{
+			float out = fabsf((i == 0 ? player->posX : i == 1 ? player->posY : player->posZ + 60) - c[i]) - c[3 + i];
+			if (out > 0) away += out * out;
+		}
+		if (away < nearest) { nearest = away; players = candidate; }
+		return away > 0;
+	});
+	return players;	// a cell without rooms: none, as for a camera that stands there
+}
+
+// After the engine has opened the player's room and what its portals show: every room it left shut is
+// opened too, the way the engine opens the camera's room (0x00AE47B4 on): a view frustum of its own made
+// from the camera (allocated on the engine's heap; the reset at 0x00436B40 frees it next frame), and the
+// cull result 1 on its bound and on the bounds listed at room +0xD0. From the player's room alone the
+// engine opens only what the portals show to a camera that is not in the room, and a radroach in the
+// next room was an enemy in the black (2026-11-23). A room marked open without a frustum crashes the
+// renderer (0x00AE242B reads it), which is why this is done the engine's way and not by the mark alone.
+// No occluders are added to these frustums: nothing in such a room is hidden behind another room.
+static void OpenRoomsOriginal();
+// The engine's function once more (not as the frame's first call, which resets scene +0x1DC).
+static void CallOpenRooms(void* scene, void* room, void* camera, void* planes)
+{
+	__asm
+	{
+		push 0
+		push planes
+		push camera
+		push room
+		mov ecx, scene
+		call OpenRoomsOriginal
+	}
+}
+
+static void __cdecl OpenOtherRooms(void* scene, void* room, void* camera, void* planes)
+{
+	if (!g_iso || camera != WorldCamera()) return;
+	// Handed no room, the engine marks the camera as outside every room (scene +0x1DC = 1, 0x00AE4949), and
+	// what is in no room is drawn too. Handed the nearest room alone, Vault 101's diner by Butch's mother's
+	// quarters was left out (2026-12-16).
+	if (room) CallOpenRooms(scene, nullptr, camera, planes);
+	// And handed each room with a portal it has not walked through (state 0 at portal +0x40): it walks only
+	// what one room's portals show through the next one's, so the hall floors under the other portals' shared
+	// geometry were black, a different patch wherever the player stood (2026-12-16). From each room its
+	// portals are tested against the whole view; one that fails then is out of view.
+	EachRoom([&](UInt8* other, UInt8*)
+	{
+		int n = 0;
+		for (UInt8** item = *(UInt8***)(other + 0xB4); item && n < 500 && !IsBadReadPtr(item, 12); item = (UInt8**)item[0], ++n)
+			if (item[2] && !IsBadReadPtr(item[2], 0x44) && *(UInt32*)(item[2] + 0x40) == 0)
+			{
+				CallOpenRooms(scene, other, camera, planes);
+				break;
+			}
+		return true;
+	});
+	// A room the engine opened through a doorway has the doorway's outline for its frustum, and its bounds
+	// outside that outline shut: Vault 101's diner beyond a hall was left out (2026-12-16). It is opened whole
+	// the same way: its frustum made the camera's again, its bounds marked open.
+	EachRoom([camera](UInt8* room, UInt8* shape)
+	{
+		void* frustum = *(void**)(room + 0xCC);
+		if (!frustum && *(UInt32*)(shape + 8) == 1) return true;	// open already
+		if (!frustum)
+		{
+			frustum = ((void* (__thiscall*)(void*, UInt32))0x0086B930)((void*)0x01090A78, 0xA4);
+			if (!frustum) return true;
+			frustum = ((void* (__thiscall*)(void*))0x00AA8410)(frustum);
+			((void (__thiscall*)(void*, void*))0x004344F0)(room, frustum);
+		}
+		((void (__thiscall*)(void*, void*))0x00AA7C50)(frustum, camera);
+		*(UInt32*)(shape + 8) = 1;
+		int inner = 0;
+		for (UInt8** item = *(UInt8***)(room + 0xD0); item && inner < 500 && !IsBadReadPtr(item, 12); item = (UInt8**)item[0], ++inner)
+		{
+			UInt8* other = item[2] && !IsBadReadPtr(item[2], 0x10) ? *(UInt8**)(item[2] + 0x0C) : nullptr;
+			if (other && !IsBadWritePtr(other + 8, 4)) *(UInt32*)(other + 8) = 1;
+		}
+		return true;
+	});
+}
+
+// The engine's function, entered past the two instructions the hook's jump replaced.
+__declspec(naked) static void OpenRoomsOriginal()
+{
+	__asm
+	{
+		push -1
+		push 0x00C77F28
+		push 0x00AE4667
+		ret
+	}
+}
+
+// In place of the engine's function (thiscall: room, camera, ?, flag; returns with ret 0x10).
+__declspec(naked) static void OpenRoomsHook()
+{
+	__asm
+	{
+		push ecx				// [esp] this, +4 return address, +8 room, +0C camera, +10 ?, +14 flag
+		mov eax, [esp + 0x0C]
+		push eax
+		mov eax, [esp + 0x0C]	// the room (one push further down)
+		push eax
+		call RoomForCamera
+		add esp, 8
+		mov [esp + 8], eax		// the room the engine is to open
+		mov eax, [esp + 0x14]	// the four arguments again, last first; each push moves the next one up
+		push eax
+		mov eax, [esp + 0x14]
+		push eax
+		mov eax, [esp + 0x14]
+		push eax
+		mov eax, [esp + 0x14]
+		push eax
+		mov ecx, [esp + 0x10]	// this
+		call OpenRoomsOriginal	// takes its four arguments off the stack
+		push eax				// its result, kept: [esp] result, +4 this, +8 return, +0C room, +10 camera, +14 ?
+		push dword ptr [esp + 0x14]	// OpenOtherRooms(this, room, camera, ?), last first
+		push dword ptr [esp + 0x14]
+		push dword ptr [esp + 0x14]
+		push dword ptr [esp + 0x10]
+		call OpenOtherRooms
+		add esp, 16
+		pop eax
+		pop ecx
+		ret 0x10
+	}
+}
+
+// Outdoors, under a roof: the ceiling cut comes on, as it is indoors. The door of Vault 101 opens into a
+// cave mouth roofed with rock, and the player stood in it unseen from all four view directions
+// (2026-11-24). A roof = the collision world has something within 300 units straight above the head
+// (tree canopies have no collision, so they do not count). Three answers in a row decide, so that
+// walking under a beam does not flick the cut on and off. The cut takes the hillside above that height
+// away as well, and the sky shows where it was.
+// Tried and dropped: ghosting or hiding only what the ray upward meets (one rock of several, and those
+// rocks do not ghost at all); switching the sky off for a black surround ("ToggleSky": the scene went
+// grey and the uncleared edge of the picture smeared).
+static float g_roofCut = 160;		// the ini's CutHeight (LoadConfig sets it)
+static bool g_roofCutOn = false;	// the cut is on because of a roof outdoors
+// A canyon: the ground itself rises between the camera and the player. The Pitt's train yard lies in one, and
+// its rim hid the player and Wernher (2026-11-25); the ground has no reference to ghost. The line from the
+// chest to the camera is followed to the first landscape it meets; when that is well above the head the cut
+// comes on just under it, which clears the line and keeps the ledges below. Any worldspace, unlike the roof.
+// Ordinary slopes never meet the line: it climbs at the view's pitch (30 degrees).
+static float g_rimCut = 0;	// that cut's height above the feet; 0 = none
+static void RoofCut(bool on)
+{
+	if (on == g_roofCutOn) return;
+	g_roofCutOn = on;
+	g_isoCutHeight = on ? g_roofCut : g_rimCut;
+}
+static void RimTick(PlayerCharacter* player, const float toCamera[3])
+{
+	float rim = 0, from[3] = { player->posX, player->posY, player->posZ + 60 }, end[3];
+	for (int i = 0; i < 3; ++i) end[i] = from[i] + toCamera[i] * 3000;
+	for (int step = 0; step < 12; ++step)
+	{
+		RayHit hit;
+		if (!RayCast(player->parentCell, from, end, &hit)) break;
+		if (hit.layer == 13) { if (hit.pos[2] - player->posZ > 300) rim = hit.pos[2] - player->posZ - 40; break; }	// 13: terrain
+		for (int i = 0; i < 3; ++i) from[i] = hit.pos[i] + toCamera[i] * 8;
+	}
+	static int agree = 0;	// three answers in a row switch it, as for the roof
+	agree = (rim > 0) != (g_rimCut > 0) ? agree + 1 : 0;
+	if (agree < 3 && !(rim > 0 && g_rimCut > 0)) return;
+	if ((rim > 0) != (g_rimCut > 0)) Log("mode: %s: cut %s (%.0f above the feet)", rim > 0 ? "the ground rises between the camera and the player" : "the ground is clear again", rim > 0 ? "on" : "off", rim);
+	agree = 0;
+	g_rimCut = rim;
+}
+static void RoofTick(PlayerCharacter* player, const float toCamera[3])
+{
+	bool outdoors = !(*((UInt8*)player->parentCell + 0x24) & 1);
+	if (!outdoors) { g_roofCutOn = false; g_rimCut = 0; return; }	// the cell's own set-up has the cut now
+	RimTick(player, toCamera);
+	// Only in the Wasteland itself (worldspace 0000003C; a cell's worldspace is at +0xC0). Megaton, a
+	// world of its own, lies in a crater: under one of its roofs the cut took the whole town away and left
+	// the sky (2026-11-24). The cut reads where the ground round the player is level or open on a side.
+	// The add-ons' worlds too (load index above 00): The Pitt's gate lies under its street level, a slab
+	// that covered everything but a hole round the player (2026-11-25).
+	TESForm* world = *(TESForm**)((UInt8*)player->parentCell + 0xC0);
+	if (!world || (world->refID != 0x0000003C && world->refID >> 24 == 0)) { RoofCut(false); g_isoCutHeight = g_rimCut; return; }
+	g_isoCutHeight = g_roofCutOn ? g_roofCut : g_rimCut;	// a cell change outdoors sets it to 0 by itself
+	static int agree = 0;
+	float head[3] = { player->posX, player->posY, player->posZ + 130 }, above[3] = { head[0], head[1], head[2] + 300 };	// low roofs only: a walkway far overhead (Megaton) should not cut the town
+	RayHit roof;
+	bool covered = RayCast(player->parentCell, head, above, &roof);
+	agree = covered != g_roofCutOn ? agree + 1 : 0;
+	if (agree < 3) return;
+	agree = 0;
+	RoofCut(covered);
+	Log("mode: outdoors %s a roof (%08lX, %.0f above the head): ceiling cut %s", covered ? "under" : "out from under",
+		covered && roof.ref ? roof.ref->refID : 0, covered ? roof.pos[2] - head[2] : 0.0f, covered ? "on" : "off");
+}
+
+static void NudgeZoom(float notches);
+
+// In a talk or barter shown in the isometric view (no talking head) the game holds first person, and the
+// body was not drawn: the player vanished for the whole conversation (user, 2026-12-16). The body is drawn
+// anyway: its root node (the reference's loaded data +0x5C, its +0x14) let in (flags +0x30, bit 0 = left
+// out), and the first-person one (PlayerCharacter +0x5F0) left out until the talk is over.
+static void ShowBodyInTalk(PlayerCharacter* player, bool show)
+{
+	static UInt8* armsLeftOut = nullptr;
+	if (!show)
+	{
+		if (armsLeftOut) *(UInt32*)(armsLeftOut + 0x30) &= ~1u;
+		armsLeftOut = nullptr;
+		return;
+	}
+	UInt8* loaded = *(UInt8**)((UInt8*)player + 0x5C);
+	UInt8* body = loaded ? *(UInt8**)(loaded + 0x14) : nullptr;
+	UInt8* arms = *(UInt8**)((UInt8*)player + 0x5F0);
+	if (!body || body == arms) return;
+	*(UInt32*)(body + 0x30) &= ~1u;
+	if (arms) { *(UInt32*)(arms + 0x30) |= 1; armsLeftOut = arms; }
+}
+
+// Outdoors the sun lights the view from behind the camera's left, at its real height in the sky. Fallout
+// 3's sun shone into the camera in some of the four views, and every face turned to the player was in
+// shade, lit only by the weather's ambient (dark teal in the Mall at 11:30, the light 160 degrees off the
+// view; user, 2026-12-17). The sky is never in this view, so where the sun stands in it shows nowhere else.
+// The sun: ShadowSceneNode (0x0116EFB8) +0xE0, its ShadowSceneLight +0xF8, an NiDirectionalLight (vtable
+// 0x00E230BC) under an unturned node; its direction is its rotation's first column (local +0x34, world
+// +0x68) and +0xF0. What the sky writes there is kept, and put back when the mode leaves the view.
+static void SunFollowView(bool on)
+{
+	static UInt8* light = nullptr;
+	static float real[9], written[3];
+	static bool turned = false;
+	UInt8* scene = *(UInt8**)0x0116EFB8;
+	UInt8* holder = scene ? *(UInt8**)(scene + 0xE0) : nullptr;
+	UInt8* now = holder ? *(UInt8**)(holder + 0xF8) : nullptr;
+	if (!now || *(UInt32*)now != 0x00E230BC) return;
+	if (now != light) { light = now; turned = false; }
+	float* local = (float*)(light + 0x34);
+	float* world = (float*)(light + 0x68);
+	float* worldDir = (float*)(light + 0xF0);
+	if (!turned || fabsf(local[0] - written[0]) + fabsf(local[3] - written[1]) + fabsf(local[6] - written[2]) > 1e-4f)
+		memcpy(real, local, sizeof(real));	// the sky moved the sun since the last write
+	if (!on)
+	{
+		if (!turned) return;
+		memcpy(local, real, sizeof(real));
+		memcpy(world, real, sizeof(real));
+		worldDir[0] = real[0]; worldDir[1] = real[3]; worldDir[2] = real[6];
+		turned = false;
+		return;
+	}
+	float yaw = (g_isoYaw + 45) * 3.14159265f / 180;	// travelling 45 degrees right of the view
+	float down = real[6] < -0.34f ? real[6] : -0.34f;	// at least 20 degrees up, night and dawn too
+	float flat = sqrtf(1 - down * down);
+	float d[3] = { sinf(yaw) * flat, cosf(yaw) * flat, down };
+	float side[3] = { -cosf(yaw), sinf(yaw), 0 };
+	float up[3] = { d[1] * side[2] - d[2] * side[1], d[2] * side[0] - d[0] * side[2], d[0] * side[1] - d[1] * side[0] };
+	for (int row = 0; row < 3; ++row)
+	{
+		local[row * 3] = world[row * 3] = d[row];
+		local[row * 3 + 1] = world[row * 3 + 1] = side[row];
+		local[row * 3 + 2] = world[row * 3 + 2] = up[row];
+	}
+	memcpy(worldDir, d, sizeof(d));
+	memcpy(written, d, sizeof(d));
+	turned = true;
+}
+// The sky writes the sun's rotation into the light in the Sun's update (vtable 0x00DE804C, slot 3 =
+// 0x00580050, thiscall with two arguments), after the camera's: turned from the camera hook, the light was
+// put back before it was drawn (2026-12-17). So it is turned straight after that write.
+static bool g_sunFollows = false;	// set by the camera hook each frame
+static void __fastcall SunUpdateHook(void* sun, void*, void* a, void* b)
+{
+	((void (__thiscall*)(void*, void*, void*))0x00580050)(sun, a, b);
+	SunFollowView(g_sunFollows);
+}
+
+static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData)
+{
+	ActionsFrame();
+	CombatFrame();
+	if (g_iso)
+	{
+		// The first-person crosshair means nothing in this view. The HUD shows it again on every mode
+		// change, so it is hidden every frame. HUDMainMenu* 0x010762B4, crosshair tile +0x12C, trait
+		// 0xFA3 = visible, Tile::GetValue 0x00BECF40 (all from Fallout3-FLOW's notes).
+		UInt8* hud = *(UInt8**)0x010762B4;
+		Tile* crosshair = hud ? *(Tile**)(hud + 0x12C) : nullptr;
+		if (crosshair && ((float (__thiscall*)(Tile*, UInt32))0x00BECF40)(crosshair, 0xFA3) > 0)
+			CALL_MEMBER_FN(crosshair, SetFloatValue)(0xFA3, 0, true);
+	}
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	float face[3], faceDir[3], faceRight[3], faceUp[3];
+	bool headShot = g_iso && player && !MenuVisible(kMenuType_RaceSex) && TalkCamera(face, faceDir, faceRight, faceUp);
+	ShowBodyInTalk(player, g_iso && player && !headShot && !player->bThirdPerson && (MenuVisible(kMenuType_Dialog) || MenuVisible(kMenuType_Barter)));
+	if (headShot)
+	{
+		// A talking head: the face close-up, in perspective (talk.cpp).
+		float* rot = (float*)(node + 0x34);
+		for (int row = 0; row < 3; ++row)
+		{
+			rot[row * 3 + 0] = faceRight[row];
+			rot[row * 3 + 1] = faceDir[row];
+			rot[row * 3 + 2] = faceUp[row];
+		}
+		memcpy(node + 0x58, face, sizeof(face));
+		RECT client;
+		UInt8* camera = WorldCamera();
+		if (camera && GetClientRect(g_hwnd, &client) && client.right > 0)
+		{
+			float* f = (float*)(camera + 0xDC);
+			TalkFrustum((float)client.bottom / client.right, &f[0], &f[1], &f[2], &f[3], &f[4], &f[5]);
+			camera[0xF4] = 0;
+		}
+	}
+	// Not in the face editor (Pinkerton's surgery): the game shows the face from the first-person camera and
+	// puts the player in first person for it; the mode put third person back 147 times, the preview black
+	// (2026-12-03). After it closes, third person is asked for again here.
+	else if (g_iso && player && !MenuVisible(kMenuType_RaceSex))
+	{
+		// The game can put the player back into first person by itself (Operation Anchorage does for its
+		// wake-up scene, 2026-11-23): the body is then not drawn, and the view shows only the ring. The
+		// mode asks for third person again, at most twice a second (the switch takes a frame or two).
+		// Not during a talk without a talking head: the game holds first person through it, and the request
+		// went out twice a second for a whole conversation (274 times with an Enclave scientist, 2026-11-25).
+		// Nor in a barter opened from a talk: Tobar's, 2026-11-25.
+		static DWORD lastAsked = 0;
+		if (!player->bThirdPerson && !MenuVisible(kMenuType_Dialog) && !MenuVisible(kMenuType_Barter) && GetTickCount() - lastAsked > 500)
+		{
+			lastAsked = GetTickCount();
+			((bool (__thiscall*)(PlayerCharacter*, char))0x00775430)(player, 0);
+			Log("mode: the game went to first person; third person asked for again");
+		}
+		const float deg = 3.14159265f / 180;
+		float sy = sinf(g_isoYaw * deg), cy = cosf(g_isoYaw * deg);
+		float sp = sinf(g_isoPitch * deg), cp = cosf(g_isoPitch * deg);
+		// Camera axes in world space; yaw 0 looks north (+Y), pitch is degrees below horizontal.
+		float dir[3]   = { sy * cp, cy * cp, -sp };
+		float right[3] = { cy, -sy, 0 };
+		float up[3]    = { sy * sp, cy * sp, cp };
+		// The node's columns are (right, direction, up): its child NiCamera looks along local +X
+		// with the fixed local rotation [0 0 1 | 1 0 0 | 0 1 0] (seen in game 2026-11-17).
+		float* rot = (float*)(node + 0x34);
+		for (int row = 0; row < 3; ++row)
+		{
+			rot[row * 3 + 0] = right[row];
+			rot[row * 3 + 1] = dir[row];
+			rot[row * 3 + 2] = up[row];
+		}
+		float* pos = (float*)(node + 0x58);
+		float back = g_isoDistance;
+		pos[0] = player->posX - dir[0] * back;
+		pos[1] = player->posY - dir[1] * back;
+		// The height the view follows eases after the player's, about a quarter second behind: following it
+		// at once bobbed the whole picture over rocks, rubble and stairs (YouTube comment, 2026-12-18). A
+		// change of more than 300 (a door, an elevator, a load) is taken at once.
+		static float followZ = 0;
+		static DWORD followedAt = 0;
+		DWORD nowMs = GetTickCount();
+		float step = (std::min)(1.0f, (nowMs - followedAt) / 250.0f);
+		followZ = !followedAt || fabsf(player->posZ - followZ) > 300 ? player->posZ : followZ + (player->posZ - followZ) * step;
+		followedAt = nowMs;
+		pos[2] = followZ + kTargetHeight - dir[2] * back;
+		for (int i = 0; i < 3; ++i) g_isoCamPos[i] = pos[i];
+		g_isoCutZ = player->posZ + g_isoCutHeight;
+		g_ghostFloorZ = player->posZ + 8;
+		if (!MenuMode() && g_isoBaseWidth > 0)
+		{
+			// DirectInput mouse wheel delta (OSInputGlobals* 0x011795C4, DIMOUSESTATE2::lZ at +0x1B2C).
+			// Fallout 3 acquires the mouse in DISCL_EXCLUSIVE by default, so WM_MOUSEWHEEL never arrives.
+			UInt8* input = *(UInt8**)0x011795C4;
+			if (input && !IsBadReadPtr(input + 0x1B2C, 4))
+			{
+				SInt32 dz = *(SInt32*)(input + 0x1B2C);
+				if (dz != 0)
+				{
+					*(SInt32*)(input + 0x1B2C) = 0;
+					NudgeZoom((float)dz / 120.0f);
+				}
+			}
+		}
+		static DWORD lastZoomTick = 0;
+		DWORD nowTick = GetTickCount();
+		float dt = lastZoomTick ? (nowTick - lastZoomTick) * 0.001f : 0.016f;
+		lastZoomTick = nowTick;
+		if (dt < 0.001f) dt = 0.001f;
+		if (dt > 0.1f) dt = 0.1f;
+		if (g_isoBaseWidth > 0)
+		{
+			g_zoomFactor = SmoothZoom(g_zoomFactor, g_zoomTarget, dt);
+			g_isoOrthoWidth = g_isoBaseWidth * g_zoomFactor;
+		}
+		// The engine does not set the frustum every frame in every situation (in Craterside Supply the
+		// view stayed in perspective with only SetViewFrustumHook in place), so it is also written here.
+		RECT client;
+		UInt8* camera = WorldCamera();
+		if (g_isoOrthoWidth > 0 && camera && GetClientRect(g_hwnd, &client) && client.right > 0)
+		{
+			float* f = (float*)(camera + 0xDC);	// left, right, top, bottom, near, far, then the ortho flag
+			f[1] = g_isoOrthoWidth / 2;
+			f[0] = -f[1];
+			f[2] = f[1] * client.bottom / client.right;
+			f[3] = -f[2];
+			f[4] = 10;
+			f[5] = g_isoDistance * 4;
+			camera[0xF4] = 1;
+		}
+		// The player looks level, the way it walks: a look up or down kept from the first-person hop (F)
+		// stayed on the body, which walked about gazing at the ceiling or its feet (user, 2026-12-16). The
+		// mode's own shots are steered by their own pitch (the projectile hook).
+		player->rotX = 0;
+		MouseWalk(player, pos, dir, right, up);
+		// Fade what hides the player, outdoors and in (indoors the ceiling cut takes what is above the
+		// head; walls between the camera and the player are faded here).
+		OccludersFrame();
+		static DWORD lastOccluders = 0;
+		if (GetTickCount() - lastOccluders > 100 && player->parentCell)
+		{
+			lastOccluders = GetTickCount();
+			float toCamera[3] = { -dir[0], -dir[1], -dir[2] };
+			OccludersUpdate(player, toCamera, g_fadeIndoors || !(*((UInt8*)player->parentCell + 0x24) & 1), g_roofCutOn ? 0 : g_isoDistance);	// under the roof cut the rocks are cut already
+			HideLandLod(true);
+			RoofTick(player, toCamera);
+		}
+	}
+	g_sunFollows = g_iso && !headShot && player && player->parentCell && !(*((UInt8*)player->parentCell + 0x24) & 1) && !MenuVisible(kMenuType_RaceSex);
+	((void (__thiscall*)(UInt8*, void*))0x008264C0)(node, updateData);
+}
+
+// Replacement for NiCamera::SetViewFrustum (0x00839F90, a 0x94-byte leaf the engine calls about
+// four times a frame). Same behaviour as the original, except that the world camera gets a
+// parallel-projection frustum while iso mode asks for one.
+struct NiFrustum { float left, right, top, bottom, nearPlane, farPlane; UInt8 ortho; };
+
+static void __fastcall SetViewFrustumHook(UInt8* camera, void*, const NiFrustum* frustum)
+{
+	NiFrustum iso;
+	if (g_iso && camera == WorldCamera() && !MenuVisible(kMenuType_RaceSex) && TalkFrustum(frustum->top / frustum->right, &iso.left, &iso.right, &iso.top, &iso.bottom, &iso.nearPlane, &iso.farPlane))
+	{
+		iso.ortho = 0;
+		frustum = &iso;
+	}
+	else if (g_iso && g_isoOrthoWidth > 0 && camera == WorldCamera() && !MenuVisible(kMenuType_RaceSex))
+	{
+		float aspect = frustum->top / frustum->right;	// the engine's own height/width ratio
+		iso.right = g_isoOrthoWidth / 2;
+		iso.left = -iso.right;
+		iso.top = iso.right * aspect;
+		iso.bottom = -iso.top;
+		iso.nearPlane = 10;
+		iso.farPlane = g_isoDistance * 4;
+		iso.ortho = 1;
+		frustum = &iso;
+	}
+	float nearPlane = frustum->nearPlane;
+	float farOverRatio = frustum->farPlane / *(float*)(camera + 0xFC);	// far / max far:near ratio
+	if (farOverRatio > nearPlane) nearPlane = farOverRatio;
+	float minNear = *(float*)(camera + 0xF8);
+	if (minNear > nearPlane) nearPlane = minNear;
+	NiFrustum* out = (NiFrustum*)(camera + 0xDC);
+	out->left = frustum->left;
+	out->right = frustum->right;
+	out->top = frustum->top;
+	out->bottom = frustum->bottom;
+	out->nearPlane = nearPlane;
+	out->farPlane = frustum->farPlane;
+	out->ortho = frustum->ortho;
+}
+
+// ---- Pip-Boy pages as flat panels: the mouse -----------------------------------------------------
+// On a flat page the game moves its own cursor but never draws it (showing its nodes just before the
+// menus are drawn, in 0x006268D0, changed nothing). So the Windows pointer is shown instead, as in
+// the isometric view, and its place is written into the interface manager every frame, where the
+// game's hover and click test reads it (0x00624DE0: pixels at +0x38 and +0x40).
+// Found in the cursor mover 0x0061F8C0: the cursor tile is the manager's +0x28, its node +0x2C, the
+// node's local x and z (+0x58, +0x60) are menu units from the screen centre (the screen is 960 high),
+// copies at manager +0x2C and +0x34, and +0xED says the mouse has moved.
+// shortcut: while the mouse moves, the game adds that frame's movement before this overwrites it, so
+// the tested point trails by a frame; exact once the mouse rests.
+bool g_flatPipboy = false;	// a Pip-Boy page is open and drawn flat (set by Tick)
+// A menu whose clicks follow the Windows pointer, copied into the game's cursor: the flat Pip-Boy pages
+// and the dialogue screen, where the game's own cursor is not drawn (set by Tick).
+static bool g_pointerMenu = false;
+static bool g_gameCursorShown = false;	// such a menu, but one where the game draws its own cursor
+
+// A tile anywhere under root, by name.
+static Tile* FindTile(Tile* tile, const char* name, int depth)
+{
+	if (!tile || depth > 12) return nullptr;
+	if (tile->name.m_data && !strcmp(tile->name.m_data, name)) return tile;
+	for (tList<Tile::ChildNode>::Iterator it = tile->childList.Begin(); !it.End(); ++it)
+		if (*it && it->child)
+			if (Tile* found = FindTile(it->child, name, depth + 1)) return found;
+	return nullptr;
+}
+
+static void SyncMenuCursor()
+{
+	UInt8* manager = *(UInt8**)0x01075B24;
+	UInt8* tile = manager ? *(UInt8**)(manager + 0x28) : nullptr;
+	UInt8* node = tile ? *(UInt8**)(tile + 0x2C) : nullptr;
+	POINT cursor;
+	RECT client;
+	float width = (float)*(int*)0x00F4CC4C, height = (float)*(int*)0x00F4CC50;	// the size the manager works in, pixels
+	if (!g_pointerMenu || !node || width <= 0 || height <= 0 || !GetCursorPos(&cursor) || !ScreenToClient(g_hwnd, &cursor)
+		|| !GetClientRect(g_hwnd, &client) || client.right <= 0 || client.bottom <= 0) return;
+	float x = cursor.x * width / client.right, y = cursor.y * height / client.bottom;
+	float menuX = (x - width / 2) * 960 / height, menuZ = (height / 2 - y) * 960 / height;
+	*(float*)(node + 0x58) = menuX;
+	*(float*)(node + 0x60) = menuZ;
+	*(float*)(manager + 0x2C) = menuX;
+	*(float*)(manager + 0x34) = menuZ;
+	*(float*)(manager + 0x38) = x;
+	*(float*)(manager + 0x40) = y;
+	// The world map's marker hover reads its own copy, in pixels (MapMenu update 0x00666E00 through
+	// 0x0063F530: +0x4AC x, +0x4B0 y).
+	*(float*)(manager + 0x4AC) = x;
+	*(float*)(manager + 0x4B0) = y;
+	manager[0xED] = 1;
+}
+
+// The Pip-Boy's pages (1024 x 768 units each) are laid out for the 3D Pip-Boy's screen, from the top-left
+// corner. Drawn flat while the mode is on they are centred on the screen instead, and put back for the
+// 3D Pip-Boy (first person, F): centred in the menu files themselves, they slid off its screen there
+// (a player's report, 2026-12-16). Units: the screen is 960 high and as wide as the window's shape says.
+// Drawn flat, a page's own backdrop (a solid screen picture with dark edges: the monitor look) gives way
+// to the faint black tint of the game's other menus (globals.xml _background_fill_alpha, 32), so the view
+// shows through, as before 0.1 (user, 2026-12-16). Put back for the 3D Pip-Boy.
+static void PlacePipboyPages()
+{
+	static const struct { UInt32 type; const char* backdrop; } pages[] = {
+		{ kMenuType_Inventory, "IM_Background" }, { kMenuType_Stats, "background_layout" }, { kMenuType_Map, "MM_Background" } };
+	RECT client;
+	float width = GetClientRect(g_hwnd, &client) && client.bottom > 0 ? client.right * 960.0f / client.bottom : 1280;
+	for (const auto& page : pages)
+	{
+		Menu* menu = MenuVisible(page.type) ? (Menu*)InterfaceManager::GetMenuByType(page.type) : nullptr;
+		Tile* root = menu ? (Tile*)menu->tileMenu : nullptr;
+		if (!root) continue;
+		CALL_MEMBER_FN(root, SetFloatValue)(kTileValue_x, g_iso ? (width - 1024) / 2 : 0, true);
+		CALL_MEMBER_FN(root, SetFloatValue)(kTileValue_y, g_iso ? (960 - 768) / 2.0f : 0, true);
+		Tile* back = FindTile(root, page.backdrop, 10);	// two levels down at most: the search stays short on the map's many markers
+		Tile::Value* file = back ? back->GetValue(kTileValue_filename) : nullptr;
+		if (!file || (file->str && strstr(file->str, "solid_black")) == g_iso) continue;	// set only on a change: a new file is loaded each time
+		CALL_MEMBER_FN(back, SetStringValue)(kTileValue_filename, g_iso ? "Interface\\Shared\\Background\\solid_black.dds" : "Interface\\Shared\\Background\\pipboy.dds", true);
+		CALL_MEMBER_FN(back, SetFloatValue)(kTileValue_alpha, g_iso ? 32.0f : 255.0f, true);
+	}
+}
+
+static void RingFrameEnd();	// the floor ring's frame is over (below)
+static DWORD g_mainThread = 0;	// the game's main thread (set by the first Tick)
+
+// Only on the main thread. A loading screen is drawn by the game's loading thread through the same call,
+// and touching menu tiles there while the main thread loaded the world deadlocked the game for good on
+// the loading screen after the ending (the menu thread waited on a tile lock, the main thread on the
+// heap; found with the watchdog below, 2026-11-25).
+static void BeforeMenus()
+{
+	if (GetCurrentThreadId() != g_mainThread) return;
+	RingFrameEnd();
+	SyncMenuCursor();
+	PlacePipboyPages();
+	HudBeforeDraw();
+}
+
+// Runs once a frame, just before the game draws its menus (the call at 0x0062714D), then goes on to
+// the real function with the stack untouched.
+__declspec(naked) static void DrawMenusHook()
+{
+	__asm
+	{
+		pushad
+		call BeforeMenus
+		popad
+		mov eax, 0x006268D0
+		jmp eax
+	}
+}
+
+// ---- Pip-Boy pages as flat panels: clipping -------------------------------------------------------
+// A menu piece clipped to a window (a scrolling list, a text box) is drawn with a Direct3D scissor
+// rectangle. Every one is set through 0x00B0D970 (left, top, right, bottom, lock count), a cdecl
+// function whose first instruction, "mov eax, [0x01175A98]", is five bytes: replaced by a jump here.
+// On a flat Pip-Boy page the rectangles come out in the Pip-Boy screen's own space, the same at every
+// window size: across, one pixel per menu unit (its 4:3 page, 1280 wide); down, 720 pixels for the
+// screen's 960 units. The items list's left edge came out at 376 at 1280x720 and at 3840x2160 alike, and
+// its top was right at 1280x720 (the list: 376, 165, 776, 516 at 4K; the page 341 units right of the
+// screen's left edge and 96 down: 342 and 72 of those pixels further than on the 3D Pip-Boy).
+// Drawn flat, a unit is height / 960 pixels both ways. (The 0.1 fix, width and height in a 4:3 ratio,
+// was right at 1280x720 only: at 4K the rectangle sat in the top-left corner and the lists did not
+// show at all, user 2026-12-16.)
+// shortcut: measured at 16:9 (1280x720 and 3840x2160); other shapes follow the same rule untested.
+static void __cdecl AdjustScissor(LONG* rect)
+{
+	float height = (float)*(int*)0x00F4CC50;	// the size the manager works in, pixels
+	if (!g_flatPipboy || height <= 0) return;
+	float across = height / 960, down = height / 720;
+	rect[0] = (LONG)(rect[0] * across);
+	rect[1] = (LONG)(rect[1] * down);
+	rect[2] = (LONG)(rect[2] * across + 0.5f);
+	rect[3] = (LONG)(rect[3] * down + 0.5f);
+}
+
+__declspec(naked) static void ScissorHook()
+{
+	__asm
+	{
+		pushad
+		lea eax, [esp + 0x24]	// the caller's five arguments: past the saved registers and the return address
+		push eax
+		call AdjustScissor
+		add esp, 4
+		popad
+		mov eax, ds:[0x01175A98]	// the replaced instruction
+		push 0x00B0D975
+		ret
+	}
+}
+
+// The menu pick (0x00624DE0) tests the pointer against the same rectangles, kept in the tile's screen
+// shape (+0x9C: left, top, right, bottom, ints): in the Pip-Boy screen's space on a flat page, the pointer
+// in screen pixels. At 4K no list entry, tab or button of a page answered a click (user, 2026-12-16; at
+// 1280x720 the two spaces agree). The test's "cmp byte [esp+0x17], 0" (5 bytes, 0x00625259), reached
+// only with a rectangle, is replaced by a jump here: the rectangle on its stack is scaled as AdjustScissor
+// scales the drawn one, then the instruction is repeated (its flags are the next jump's).
+__declspec(naked) static void PickBoundsHook()
+{
+	__asm
+	{
+		pushad
+		lea eax, [esp + 0x40]	// the rectangle at the caller's esp + 0x20, past the saved registers
+		push eax
+		call AdjustScissor
+		add esp, 4
+		popad
+		cmp byte ptr [esp + 0x17], 0	// the replaced instruction
+		push 0x0062525E
+		ret
+	}
+}
+
+// ---- the game's corner messages go to the bottom bar's log ------------------------------------------
+// The game shows "x was added", "you can't do that now" and the like through one function,
+// QueueUIMessage (0x0061B850; cdecl: text, emotion, icon path, sound, seconds). While the mode is on
+// the text goes to the bar's log and the corner box is not shown. The function starts with
+// "push -1 / push 0x00C80228" (7 bytes), which the hook repeats before going on at 0x0061B857.
+static bool __cdecl OnUIMessage(const char* text)
+{
+	if (!g_iso || !text || !text[0] || IsBadReadPtr(text, 1)) return false;
+	Log("message: %.120s", text);
+	if (!strncmp(text, "To enter V", 10)) return true;	// the game's tip for a key the mode has switched off
+	if (g_flatPipboy) return false;	// a page hides the bar: the game shows it in its corner, over the page
+	HudLog(text);
+	return true;
+}
+
+__declspec(naked) static void UIMessageHook()
+{
+	__asm
+	{
+		pushad
+		mov eax, [esp + 0x24]	// the text: first argument, past the saved registers and the return address
+		push eax
+		call OnUIMessage
+		add esp, 4
+		test al, al
+		popad					// leaves the flags alone
+		jnz swallow
+		push -1
+		push 0x00C80228
+		push 0x0061B857
+		ret
+	swallow:
+		mov eax, 1
+		ret
+	}
+}
+
+static void InstallCameraHook()
+{
+	if (*(UInt32*)0x0061B850 == 0x2868FF6A && *(UInt32*)0x0061B853 == 0x00C80228)
+	{
+		WriteRelJump(0x0061B850, (UInt32)UIMessageHook);
+		SafeWrite16(0x0061B855, 0x9090);
+	}
+	else Log("message hook NOT installed: unexpected code at 0061B850");
+	if (*(UInt8*)0x00B0D970 == 0xA1 && *(UInt32*)0x00B0D971 == 0x01175A98) WriteRelJump(0x00B0D970, (UInt32)ScissorHook);
+	if (*(UInt32*)0x00625259 == 0x17247C80 && *(UInt8*)0x0062525D == 0) WriteRelJump(0x00625259, (UInt32)PickBoundsHook);
+	else Log("clip hook NOT installed: unexpected code at 00B0D970");
+	if (*(UInt8*)0x0062714D == 0xE8) WriteRelCall(0x0062714D, (UInt32)DrawMenusHook);
+	else Log("menu drawing hook NOT installed: unexpected code at 0062714D");
+	// expected bytes: call 008264C0 / mov edx,[esp+4]
+	if (*(UInt32*)0x00DE8058 == 0x00580050) SafeWrite32(0x00DE8058, (UInt32)SunUpdateHook);
+	else Log("sun hook NOT installed: unexpected entry at 00DE8058");
+	if (*(UInt8*)0x0077E538 != 0xE8 || *(UInt32*)0x00839F90 != 0x0424548B)
+	{
+		Log("camera hooks NOT installed: unexpected code at 0077E538 or 00839F90");
+		return;
+	}
+	WriteRelCall(0x0077E538, (UInt32)CameraNodeUpdateHook);
+	WriteRelJump(0x00839F90, (UInt32)SetViewFrustumHook);
+	// The mod uses things through a console line ("Activate player 1"), and a console line turns on the
+	// engine's debug printing for its thread (byte +0x250 of the thread's block). A conversation opened
+	// by that activation runs its topics' tests with the printing on, and the test "is offering services"
+	// (0x00512570) then prints the name of a speaker it has not got when the speaker is no actor: an
+	// intercom in the Jefferson Memorial crashed the game (read of 0x1C at 0x004E9A10, 2026-11-24).
+	// Its "printing on?" jump is made unconditional: that test never prints.
+	// shortcut: this one test only, the one seen to crash; another test that prints through a missing
+	// actor would need the same, or the activation made without the console.
+	if (*(UInt8*)0x005125BC == 0x74) SafeWrite8(0x005125BC, 0xEB);
+	// The room-opening function starts "push -1 / push 0x00C77F28" (7 bytes): the hook repeats them.
+	if (*(UInt16*)0x00AE4660 == 0xFF6A && *(UInt8*)0x00AE4662 == 0x68 && *(UInt32*)0x00AE4663 == 0x00C77F28)
+	{
+		WriteRelJump(0x00AE4660, (UInt32)OpenRoomsHook);
+		SafeWrite16(0x00AE4665, 0x9090);
+	}
+	else Log("rooms: hook NOT installed: unexpected code at 00AE4660");
+}
+
+// ---- interior ceiling cut (spike S5) -------------------------------------------
+// A horizontal D3D clip plane a set height above the player's feet, switched on whenever the
+// renderer is set up with the isometric camera and off for every other camera (menus, HUD).
+// Renderer global 0x0108F048 (seen in SetCameraFOV at 0x00AAEB8C). Its camera-setup virtual is slot
+// 0x63 -> 0x00871CA0 (pos, dir, up, right, frustum, viewport), which builds the D3D view and
+// projection matrices and sets them on the device at +0x288. Confirmed by decompiling it.
+float g_isoCutHeight = 0;	// game units above the player's feet; 0 = no cut
+float g_isoCamPos[3];		// where the camera hook put the camera this frame
+float g_isoCutZ = 0;
+typedef void (__thiscall* SetupCamera_t)(void* renderer, const float* pos, const float* dir, const float* up,
+	const float* right, const NiFrustum* frustum, const float* viewport);
+static SetupCamera_t g_origSetupCamera = nullptr;
+static bool g_cutOn = false;	// the cut's clip plane is switched on right now
+static int g_camDebug = 0;		// camera set-ups still to log ("!camdbg")
+static int g_passDraws = 0, g_passTriangles = 0, g_passBig = 0;	// draw calls since the last camera set-up, their triangles, and how many had 500 or more
+
+// ---- the player's ring, on the floor ----------------------------------------------------------------
+// Drawn into the world's own picture and tested against its depth, after the world and before the image
+// space, so the player's legs and whatever stands in front hide it as they would a mark on the floor
+// (user, 2026-12-16: "draw on the floor / under the player"; it was a HUD picture laid over the feet).
+// The world's target and depth are the ones the isometric camera's first draw goes to. The ring goes in
+// at the first of: the engine moving to another target, a copy out of the world's (with anti-aliasing
+// the world is a multisampled surface, copied out for the image space), or a full-screen pass. The
+// trace "!ringdbg" logs a few frames of it.
+struct RingCamera { float pos[3], dir[3], up[3], right[3]; NiFrustum frustum; };
+static RingCamera g_ringCam;		// the isometric camera as last set up
+static bool g_isoCamOn = false;		// it is the camera set up right now
+static bool g_ringPlayer = false;	// wanted (hud.cpp, IsoRingWanted)
+static float g_ringReach = 0;		// the move ring's radius; 0 = none
+static int g_worldDraws = 0;		// draws with the isometric camera this frame
+static IDirect3DSurface9* g_worldTarget = nullptr, *g_worldDepth = nullptr;	// not held: valid within the frame only
+static bool g_ringDone = false;		// the frame's ring is in (or the moment for it has passed)
+static int g_ringDebug = 0;			// frames still to trace ("!ringdbg")
+// The slope under the player's ring: heights over the feet at kRingSamples points round it, and the
+// plane through the feet that fits them best (g_ringTilt: the rise per unit of cos and sin of the angle,
+// times the radius). The ring lies on that plane instead of sinking into a slope's upper side (the
+// wasteland, 2026-12-16); point by point it copied every bump of rough ground as a step. Cast on the
+// tick, not while the frame is drawn; again when the player has moved or 150 ms have passed. A cast that
+// fails (a miss, or the game's casts for the frame used up) keeps the height it had. Followed 40 up or
+// down: the bare ground and the thing the player stands on (a floor piece, a ramp). Another thing only
+// level with the feet, within 4 (the floor's next piece): a rock beside the feet was climbed, with a
+// step in the ring at its edge (2026-12-16); the ring passes under it at the feet's height, as paint on
+// the floor would.
+static const int kRingSamples = 24;
+static float g_ringGround[kRingSamples], g_ringTilt[2];
+void IsoRingWanted(bool player, float reach)
+{
+	g_ringPlayer = player;
+	g_ringReach = reach;
+	static float at[3];
+	static DWORD when = 0;
+	PlayerCharacter* p = PlayerCharacter::GetSingleton();
+	if (!player || !p || !p->parentCell) return;
+	float feet[3] = { p->posX, p->posY, p->posZ }, moved[3] = { feet[0] - at[0], feet[1] - at[1], feet[2] - at[2] };
+	float apart = moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2];
+	DWORD now = GetTickCount();
+	if (apart < 6 * 6 && now - when < 150) return;
+	if (apart > 200 * 200) memset(g_ringGround, 0, sizeof g_ringGround);	// somewhere else: nothing kept
+	memcpy(at, feet, sizeof at);
+	when = now;
+	RayHit under;
+	float downFrom[3] = { feet[0], feet[1], feet[2] + 40 }, downTo[3] = { feet[0], feet[1], feet[2] - 60 };
+	TESObjectREFR* floor = RayCast(p->parentCell, downFrom, downTo, &under) && under.ref != p ? under.ref : (TESObjectREFR*)-1;	// -1: not known
+	for (int i = 0; i < kRingSamples; ++i)
+	{
+		float a = i * 6.2831853f / kRingSamples, x = feet[0] + cosf(a) * 34, y = feet[1] + sinf(a) * 34;
+		float from[3] = { x, y, feet[2] + 40 }, to[3] = { x, y, feet[2] - 60 };
+		RayHit hit;
+		if (!RayCast(p->parentCell, from, to, &hit) || hit.ref == p) continue;
+		float rise = hit.pos[2] - feet[2];
+		g_ringGround[i] = !hit.ref || hit.ref == floor ? (std::max)(-40.0f, (std::min)(40.0f, rise)) : fabsf(rise) <= 4 ? rise : 0;
+	}
+	g_ringTilt[0] = g_ringTilt[1] = 0;
+	for (int i = 0; i < kRingSamples; ++i)	// least squares over evenly spread points: twice the mean of h cos a and h sin a
+	{
+		float a = i * 6.2831853f / kRingSamples;
+		g_ringTilt[0] += 2 * g_ringGround[i] * cosf(a) / kRingSamples;
+		g_ringTilt[1] += 2 * g_ringGround[i] * sinf(a) / kRingSamples;
+	}
+}
+
+static void __fastcall SetupCameraHook(void* renderer, void*, const float* pos, const float* dir, const float* up,
+	const float* right, const NiFrustum* frustum, const float* viewport)
+{
+	g_origSetupCamera(renderer, pos, dir, up, right, frustum, viewport);
+	IDirect3DDevice9* device = *(IDirect3DDevice9**)((UInt8*)renderer + 0x288);
+	g_isoCamOn = g_iso && frustum->ortho && fabsf(pos[0] - g_isoCamPos[0]) < 1
+		&& fabsf(pos[1] - g_isoCamPos[1]) < 1 && fabsf(pos[2] - g_isoCamPos[2]) < 1;
+	if (g_isoCamOn)
+	{
+		memcpy(g_ringCam.pos, pos, sizeof g_ringCam.pos);
+		memcpy(g_ringCam.dir, dir, sizeof g_ringCam.dir);
+		memcpy(g_ringCam.up, up, sizeof g_ringCam.up);
+		memcpy(g_ringCam.right, right, sizeof g_ringCam.right);
+		g_ringCam.frustum = *frustum;
+	}
+	if (g_ringDebug) Log("ringdbg camera set up: isometric %d, %d world draws so far", g_isoCamOn, g_worldDraws);
+	bool cut = g_isoCamOn && g_isoCutHeight > 0;
+	if (cut)
+	{
+		// With shaders D3D wants the plane in clip space. For a parallel projection a world point is
+		// cam + right*x + up*(yc*halfHeight) + dir*(near + zc*(far-near)), so "world z <= cut" becomes
+		// a plane in (yc, zc) only (right has no z).
+		float halfHeight = (frustum->top - frustum->bottom) / 2;
+		float plane[4] = { 0, -up[2] * halfHeight, -dir[2] * (frustum->farPlane - frustum->nearPlane),
+			g_isoCutZ - pos[2] - dir[2] * frustum->nearPlane };
+		device->SetClipPlane(1, plane);
+	}
+	// Plane 1, and only its own bit: plane 0 and the other bits are left as the engine has them
+	// (a cell with water renders reflection and refraction passes; not checked which planes those use).
+	DWORD planes = 0;
+	device->GetRenderState(D3DRS_CLIPPLANEENABLE, &planes);
+	device->SetRenderState(D3DRS_CLIPPLANEENABLE, cut ? planes | D3DCLIPPLANE1 : planes & ~D3DCLIPPLANE1);
+	g_cutOn = cut;
+	int draws = g_passDraws, triangles = g_passTriangles, big = g_passBig;
+	g_passDraws = g_passTriangles = g_passBig = 0;
+	if (g_camDebug > 0)	// "!camdbg": the next camera set-ups, with the fog the device has at that moment
+	{
+		--g_camDebug;
+		Log("camdbg   (the pass before this one: %d draws, %d triangles, %d draws of 500 or more)", draws, triangles, big);
+		DWORD fogOn = 0, fogColour = 0, fogStart = 0, fogEnd = 0;
+		device->GetRenderState(D3DRS_FOGENABLE, &fogOn);
+		device->GetRenderState(D3DRS_FOGCOLOR, &fogColour);
+		device->GetRenderState(D3DRS_FOGSTART, &fogStart);
+		device->GetRenderState(D3DRS_FOGEND, &fogEnd);
+		D3DVIEWPORT9 vp; device->GetViewport(&vp);
+		Log("camdbg pos (%.0f %.0f %.0f) dir (%.2f %.2f %.2f) half width %.0f near %.1f far %.0f ortho %d cut %d (z %.0f) vp %lux%lu fog %lu colour %06lX %.0f to %.0f",
+			pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], frustum->right, frustum->nearPlane, frustum->farPlane, frustum->ortho,
+			cut, g_isoCutZ, vp.Width, vp.Height, fogOn, fogColour & 0xFFFFFF, *(float*)&fogStart, *(float*)&fogEnd);
+	}
+}
+
+typedef HRESULT (__stdcall* DrawPrimitive_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT (__stdcall* DrawIndexed_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+typedef HRESULT (__stdcall* DrawUP_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
+typedef HRESULT (__stdcall* DrawIndexedUP_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
+static DrawPrimitive_t g_origDraw = nullptr;
+static DrawIndexed_t g_origDrawIndexed = nullptr;
+static DrawUP_t g_origDrawUP = nullptr;
+static DrawIndexedUP_t g_origDrawIndexedUP = nullptr;
+typedef HRESULT (__stdcall* SetRenderTarget_t)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
+typedef HRESULT (__stdcall* StretchRect_t)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
+static SetRenderTarget_t g_origSetRenderTarget = nullptr;
+static StretchRect_t g_origStretchRect = nullptr;
+typedef HRESULT (__stdcall* Present_t)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+static Present_t g_origPresent = nullptr;
+static int g_maxFps = 60;	// ini [General] MaxFPS; 0 = no cap
+
+// A point on the floor in the world's target: pixels across and down, and depth as the isometric
+// camera's parallel projection gives it (0 at the near plane, 1 at the far one).
+static RingVertex RingPoint(const float p[3], float width, float height, BYTE alpha)
+{
+	const RingCamera& c = g_ringCam;
+	const NiFrustum& f = c.frustum;
+	float rel[3] = { p[0] - c.pos[0], p[1] - c.pos[1], p[2] - c.pos[2] };
+	float x = rel[0] * c.right[0] + rel[1] * c.right[1] + rel[2] * c.right[2];
+	float y = rel[0] * c.up[0] + rel[1] * c.up[1] + rel[2] * c.up[2];
+	float z = rel[0] * c.dir[0] + rel[1] * c.dir[1] + rel[2] * c.dir[2];
+	float nx = (2 * x - (f.right + f.left)) / (f.right - f.left), ny = (2 * y - (f.top + f.bottom)) / (f.top - f.bottom);
+	return { (nx + 1) / 2 * width - 0.5f, (1 - ny) / 2 * height - 0.5f, (z - f.nearPlane) / (f.farPlane - f.nearPlane), 1, D3DCOLOR_ARGB(alpha, 70, 210, 255) };
+}
+
+// A soft band round the player's feet: clear at its inner and outer edge, alpha in the middle. Lifted 3
+// units off the floor so the floor under it does not win the depth test; on the slope round the feet when
+// given (g_ringTilt, for a ring of radius 34), else flat at the feet.
+static void RingBand(IDirect3DDevice9* d, const float feet[3], float radius, float band, BYTE alpha, float width, float height, const float* tilt)
+{
+	const int kSteps = 72;
+	RingVertex strip[2][(kSteps + 1) * 2];
+	for (int i = 0; i <= kSteps; ++i)
+	{
+		float a = i * 6.2831853f / kSteps, c = cosf(a), s = sinf(a);
+		for (int k = 0; k < 3; ++k)
+		{
+			float r = radius + (k - 1) * band / 2, rise = tilt ? (tilt[0] * c + tilt[1] * s) * r / 34 : 0;
+			float p[3] = { feet[0] + c * r, feet[1] + s * r, feet[2] + 3 + rise };
+			RingVertex v = RingPoint(p, width, height, k == 1 ? alpha : 0);
+			if (k < 2) strip[0][i * 2 + k] = v;		// inner edge to middle
+			if (k > 0) strip[1][i * 2 + k - 1] = v;	// middle to outer edge
+		}
+	}
+	for (auto& part : strip) g_origDrawUP(d, D3DPT_TRIANGLESTRIP, kSteps * 2, part, sizeof(RingVertex));
+}
+
+static void DrawRing(IDirect3DDevice9* d, const char* when, bool rebind)
+{
+	g_ringDone = true;
+	if (g_ringDebug) Log("ringdbg ring's moment: %s, after %d world draws (target %p depth %p; wanted %d, reach %.0f)", when, g_worldDraws, g_worldTarget, g_worldDepth, g_ringPlayer, g_ringReach);
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	D3DSURFACE_DESC desc;
+	if (!g_iso || !player || (!g_ringPlayer && g_ringReach <= 0) || !g_worldTarget || !g_worldDepth || FAILED(g_worldTarget->GetDesc(&desc))) return;
+	IDirect3DStateBlock9* saved = nullptr;	// made and let go each time: a state block kept would stop the device's reset
+	if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved) return;
+	IDirect3DSurface9* target = nullptr, *depth = nullptr;
+	if (rebind)
+	{
+		d->GetRenderTarget(0, &target);
+		d->GetDepthStencilSurface(&depth);
+		g_origSetRenderTarget(d, 0, g_worldTarget);
+		d->SetDepthStencilSurface(g_worldDepth);
+	}
+	D3DVIEWPORT9 view = { 0, 0, desc.Width, desc.Height, 0, 1 };
+	d->SetViewport(&view);
+	d->SetVertexShader(nullptr);
+	d->SetPixelShader(nullptr);
+	d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+	for (DWORD i = 0; i < 8; ++i) d->SetTexture(i, nullptr);
+	static const DWORD states[][2] = { { D3DRS_ZENABLE, D3DZB_TRUE }, { D3DRS_ZFUNC, D3DCMP_LESSEQUAL }, { D3DRS_ZWRITEENABLE, FALSE },
+		{ D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SRCBLEND, D3DBLEND_SRCALPHA }, { D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA },
+		{ D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
+		{ D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_LIGHTING, FALSE }, { D3DRS_FOGENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
+		{ D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_SCISSORTESTENABLE, FALSE },
+		{ D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE },
+		{ D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SHADEMODE, D3DSHADE_GOURAUD } };
+	for (auto& st : states) d->SetRenderState((D3DRENDERSTATETYPE)st[0], st[1]);
+	d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+	d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+	d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+	float feet[3] = { player->posX, player->posY, player->posZ };
+	if (g_ringPlayer) RingBand(d, feet, 34, 10, 235, (float)desc.Width, (float)desc.Height, g_ringTilt);
+	// The move ring is not hidden by what stands in front: behind shelves and walls it showed only in
+	// pieces, and it is there to be read (the fight in Super-Duper Mart's back room, 2026-12-16).
+	d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+	if (g_ringReach > 0) RingBand(d, feet, g_ringReach, 6, 170, (float)desc.Width, (float)desc.Height, nullptr);
+	if (rebind)
+	{
+		g_origSetRenderTarget(d, 0, target);
+		d->SetDepthStencilSurface(depth);
+		if (target) target->Release();
+		if (depth) depth->Release();
+	}
+	saved->Apply();
+	saved->Release();
+}
+
+// Every draw: the world's target and depth from the isometric camera's first, and the ring at the first
+// full-screen pass after the world, if no earlier moment took it.
+static void RingOnDraw(IDirect3DDevice9* d, UINT triangles)
+{
+	if (g_ringDone) return;
+	if (triangles <= 2 && g_worldDraws >= 20)
+	{
+		DWORD depthTest = TRUE;
+		d->GetRenderState(D3DRS_ZENABLE, &depthTest);
+		if (!depthTest) { DrawRing(d, "first full-screen pass", true); return; }
+	}
+	if (!g_isoCamOn || g_worldDraws++) return;
+	IDirect3DSurface9* s = nullptr;
+	if (SUCCEEDED(d->GetRenderTarget(0, &s)) && s) { g_worldTarget = s; s->Release(); }
+	s = nullptr;
+	if (SUCCEEDED(d->GetDepthStencilSurface(&s)) && s) { g_worldDepth = s; s->Release(); }
+}
+
+// Before the menus: the world's part of the frame is over.
+static void RingFrameEnd()
+{
+	if (!g_ringDone && g_ringDebug && (g_ringPlayer || g_ringReach > 0)) Log("ringdbg frame ended with no moment for the ring (%d world draws)", g_worldDraws);
+	if (g_ringDebug && !--g_ringDebug) Log("ringdbg done");
+	g_ringDone = false;
+	g_worldDraws = 0;
+	g_worldTarget = g_worldDepth = nullptr;
+}
+
+static HRESULT __stdcall SetRenderTargetHook(IDirect3DDevice9* d, DWORD index, IDirect3DSurface9* surface)
+{
+	if (g_ringDebug) Log("ringdbg target %lu -> %p (world's %p, %d world draws)", index, surface, g_worldTarget, g_worldDraws);
+	IDirect3DSurface9* now = nullptr;
+	if (!g_ringDone && index == 0 && g_worldTarget && surface != g_worldTarget && g_worldDraws >= 20 && SUCCEEDED(d->GetRenderTarget(0, &now)) && now)
+	{
+		bool world = now == g_worldTarget;
+		now->Release();
+		if (world) DrawRing(d, "move to another target", false);
+	}
+	return g_origSetRenderTarget(d, index, surface);
+}
+
+static HRESULT __stdcall StretchRectHook(IDirect3DDevice9* d, IDirect3DSurface9* from, const RECT* fromRect, IDirect3DSurface9* to, const RECT* toRect, D3DTEXTUREFILTERTYPE filter)
+{
+	if (g_ringDebug) Log("ringdbg copy %p -> %p (world's %p, %d world draws)", from, to, g_worldTarget, g_worldDraws);
+	if (!g_ringDone && from && from == g_worldTarget && g_worldDraws >= 20) DrawRing(d, "copy out of the world's target", true);
+	return g_origStretchRect(d, from, fromRect, to, toRect, filter);
+}
+
+// Red arrows at the screen's edges toward the enemies of a fight outside it, drawn over the finished frame
+// (the HUD included) while no menu is up; the one whose turn it is larger. It was not always plain what the
+// player was fighting: a fight takes in actors 4000 off (user, 2026-12-17). The arrows keep above the
+// bottom bar (Fallout 1-style or the game's own), on the line from the screen's middle to the enemy.
+// The minimap (minimap.cpp) goes under them, cut to its square.
+static void DrawFoeArrows(IDirect3DDevice9* d)
+{
+	POINT at[32];
+	bool acting[32];
+	RECT client, clip;
+	bool shown = g_iso && !MenuMode();
+	int n = shown ? CombatFoesOffScreen(at, acting, 32) : 0;
+	IDirect3DSurface9* back = nullptr;
+	D3DSURFACE_DESC desc;
+	if (!shown || !GetClientRect(g_hwnd, &client) || client.right <= 0 || FAILED(d->GetRenderTarget(0, &back)) || !back) return;
+	HRESULT got = back->GetDesc(&desc);
+	back->Release();
+	if (FAILED(got)) return;
+	static std::vector<RingVertex> map;
+	map.clear();
+	bool mapShown = MinimapBuild((float)desc.Width, (float)desc.Height, g_isoYaw, map, &clip);
+	if (!n && !mapShown) return;
+	IDirect3DStateBlock9* saved = nullptr;
+	if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved) return;
+	float w = (float)desc.Width, h = (float)desc.Height, sx = w / client.right, sy = h / client.bottom;
+	float cx = w / 2, cy = h / 2, margin = h * 0.04f, bottom = h * 0.78f, size = h * 0.024f;
+	D3DVIEWPORT9 view = { 0, 0, desc.Width, desc.Height, 0, 1 };
+	d->SetViewport(&view);
+	d->SetVertexShader(nullptr);
+	d->SetPixelShader(nullptr);
+	d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+	for (DWORD i = 0; i < 8; ++i) d->SetTexture(i, nullptr);
+	static const DWORD states[][2] = { { D3DRS_ZENABLE, D3DZB_FALSE }, { D3DRS_ZWRITEENABLE, FALSE },
+		{ D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SRCBLEND, D3DBLEND_SRCALPHA }, { D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA },
+		{ D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
+		{ D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_LIGHTING, FALSE }, { D3DRS_FOGENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
+		{ D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_SCISSORTESTENABLE, FALSE },
+		{ D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE },
+		{ D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SHADEMODE, D3DSHADE_FLAT } };
+	for (auto& st : states) d->SetRenderState((D3DRENDERSTATETYPE)st[0], st[1]);
+	d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+	d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+	d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+	if (mapShown && SUCCEEDED(d->BeginScene()))
+	{
+		d->SetScissorRect(&clip);
+		d->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+		for (size_t first = 0; first < map.size(); first += 30000)	// at most 10,000 triangles a call
+			g_origDrawUP(d, D3DPT_TRIANGLELIST, (UINT)((std::min)(map.size() - first, (size_t)30000) / 3), &map[first], sizeof(RingVertex));
+		d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		d->EndScene();
+	}
+	RingVertex tris[32 * 6];
+	int count = 0;
+	for (int i = 0; i < n; ++i)
+	{
+		float dx = at[i].x * sx - cx, dy = at[i].y * sy - cy, length = sqrtf(dx * dx + dy * dy);
+		if (length < 1) continue;
+		// Where that line leaves the box the arrows keep to: its tip.
+		float t = 1e9f;
+		if (dx > 0) t = (std::min)(t, (w - margin - cx) / dx);
+		if (dx < 0) t = (std::min)(t, (margin - cx) / dx);
+		if (dy > 0) t = (std::min)(t, (bottom - cy) / dy);
+		if (dy < 0) t = (std::min)(t, (margin - cy) / dy);
+		float ux = dx / length, uy = dy / length, s = acting[i] ? size * 1.5f : size;
+		float tip[2] = { cx + dx * t, cy + dy * t };
+		for (int layer = 0; layer < 2; ++layer)	// a dark rim, then the red
+		{
+			float grow = layer ? 1 : 1.25f, back = s * 1.6f * grow, half = s * 0.75f * grow;
+			float tx = tip[0] + ux * (grow - 1) * s, ty = tip[1] + uy * (grow - 1) * s;
+			D3DCOLOR colour = layer ? D3DCOLOR_ARGB(235, 225, 35, 25) : D3DCOLOR_ARGB(200, 0, 0, 0);
+			tris[count++] = { tx, ty, 0, 1, colour };
+			tris[count++] = { tx - ux * back - uy * half, ty - uy * back + ux * half, 0, 1, colour };
+			tris[count++] = { tx - ux * back + uy * half, ty - uy * back - ux * half, 0, 1, colour };
+		}
+	}
+	if (count && SUCCEEDED(d->BeginScene()))
+	{
+		g_origDrawUP(d, D3DPT_TRIANGLELIST, count / 3, tris, sizeof(RingVertex));
+		d->EndScene();
+	}
+	saved->Apply();
+	saved->Release();
+}
+
+// The frame cap. Fallout 3's engine is made for 60 frames a second: faster, its animations, physics and
+// scripted scenes go wrong (the opening's scenes, full screen on a 240 Hz screen with vsync on, 2026-12-16).
+// Each frame waits here, before it is shown, until its time has come.
+static UInt32 g_framesShown = 0;	// for "!fps"
+static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* fromRect, const RECT* toRect, HWND window, const RGNDATA* dirty)
+{
+	++g_framesShown;
+	DrawFoeArrows(d);
+	static LARGE_INTEGER freq, first, next;
+	static int frames = 0;
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); timeBeginPeriod(1); first = next = now; }
+	// Once, ten seconds in at 60: the rate the game ran at (158 uncapped on the 240 Hz screen, at the main menu).
+	if (++frames == 600) Log("frames: %.0f a second (cap %d)", 599.0 * freq.QuadPart / (now.QuadPart - first.QuadPart), g_maxFps);
+	if (g_maxFps > 0)
+	{
+		next.QuadPart += freq.QuadPart / g_maxFps;
+		if (next.QuadPart < now.QuadPart) next = now;	// running late: no wait, and no rush to catch up
+		for (LONGLONG left; QueryPerformanceCounter(&now), (left = next.QuadPart - now.QuadPart) > 0;)
+			if (left > freq.QuadPart / 500) Sleep(1); else YieldProcessor();	// the last 2 ms spun: Sleep overshoots
+	}
+	return g_origPresent(d, fromRect, toRect, window, dirty);
+}
+
+// The engine's full-screen passes (image space, and in a cell with water the copies and blends it
+// draws after setting the world camera up a second time) are rectangles of two triangles, drawn while
+// the cut's clip plane is still switched on: they were clipped like ceilings, and the Jefferson
+// Memorial's rotunda drew black (2026-11-23). So the cut is lifted for a draw of at most two triangles
+// with the depth test off, and put back after it. Device vtable slots 81 to 84 (d3d9.h's order).
+struct LiftCut
+{
+	IDirect3DDevice9* device; DWORD planes; bool lifted;
+	LiftCut(IDirect3DDevice9* d, UINT triangles) : device(d), planes(0), lifted(false)
+	{
+		++g_passDraws; g_passTriangles += triangles; if (triangles >= 500) ++g_passBig;
+		RingOnDraw(d, triangles);
+		// Two triangles and no depth test: a full-screen rectangle. (Light shafts in a room are two
+		// triangles too, with the depth test on: those stay cut, or they stand up out of the room.)
+		DWORD depthTest = TRUE;
+		if (g_cutOn && triangles <= 2) device->GetRenderState(D3DRS_ZENABLE, &depthTest);
+		lifted = g_cutOn && triangles <= 2 && !depthTest;
+		if (!lifted) return;
+		device->GetRenderState(D3DRS_CLIPPLANEENABLE, &planes);
+		device->SetRenderState(D3DRS_CLIPPLANEENABLE, planes & ~D3DCLIPPLANE1);
+	}
+	~LiftCut() { if (lifted) device->SetRenderState(D3DRS_CLIPPLANEENABLE, planes | D3DCLIPPLANE1); }
+};
+// The game's particles (fire, smoke, sparks: PARTICLE.vso in the shader packages) put each quad's corners
+// in clip space as offset * ScaleAdjust (c14.xy) + the centre, and leave it to the divide by w (the depth) to
+// shrink them with distance. The parallel projection has w = 1: a burning radroach's flames came out many
+// screens across, and the empty space round the rooms washed white and yellow up to the ceiling cut's line,
+// as the Underworld clinic's fire had (user, 2026-12-16). So with the isometric camera c14 is the
+// projection's own scale before a particle draw: 2 / (right - left), 2 / (top - bottom).
+typedef HRESULT (__stdcall* SetVertexShader_t)(IDirect3DDevice9*, IDirect3DVertexShader9*);
+static SetVertexShader_t g_origSetVertexShader = nullptr;
+static bool g_particleShader = false;	// the vertex shader set now is the particles'
+static HRESULT __stdcall SetVertexShaderHook(IDirect3DDevice9* d, IDirect3DVertexShader9* shader)
+{
+	static std::map<IDirect3DVertexShader9*, bool> known;	// by its constant table's names, read once
+	g_particleShader = false;
+	if (shader)
+	{
+		auto it = known.find(shader);
+		if (it == known.end())
+		{
+			UINT size = 0;
+			std::string code;
+			if (SUCCEEDED(shader->GetFunction(nullptr, &size)) && size > 0 && size < 0x10000)
+			{
+				code.resize(size);
+				if (FAILED(shader->GetFunction(&code[0], &size))) code.clear();
+			}
+			bool particle = code.find("ScaleAdjust") != std::string::npos && code.find("InstanceData") != std::string::npos;
+			it = known.emplace(shader, particle).first;
+			if (particle) Log("renderer: the particles' vertex shader is %p", shader);
+		}
+		g_particleShader = it->second;
+	}
+	return g_origSetVertexShader(d, shader);
+}
+static void ParticleScale(IDirect3DDevice9* d)
+{
+	if (!g_particleShader || !g_isoCamOn) return;
+	const NiFrustum& f = g_ringCam.frustum;
+	float scale[4] = { 2 / (f.right - f.left), 2 / (f.top - f.bottom), 0, 0 };
+	static bool logged = false;
+	if (!logged)
+	{
+		float was[4] = {};
+		d->GetVertexShaderConstantF(14, was, 1);
+		Log("renderer: particle scale %.4f %.4f with the isometric camera (the game's %.4f %.4f)", scale[0], scale[1], was[0], was[1]);
+		logged = true;
+	}
+	d->SetVertexShaderConstantF(14, scale, 1);
+}
+
+static HRESULT __stdcall DrawHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT start, UINT count)
+{
+	LiftCut lift(d, count);
+	ParticleScale(d);
+	return g_origDraw(d, type, start, count);
+}
+// A ghost must not write depth: the edge glow on the player (an effect drawn later, tested against the depth
+// buffer) was thrown away behind a wall ghosted to 0.06, and at the top of the Washington Monument the player
+// was a ring on the floor (2026-11-24). The shader property's own "ZBuffer write" flag changed nothing. So,
+// while anything is ghosted, a blended draw that would write depth is drawn without: a ghost is the only
+// big thing drawn so; the engine's own fading-in objects lose their depth for the half second they fade.
+static int g_ghostDraws = 0;	// such draws since the last camera set-up (debug "!camdbg")
+static HRESULT __stdcall DrawIndexedHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start, UINT count)
+{
+	LiftCut lift(d, count);
+	ParticleScale(d);
+	DWORD blend = FALSE, write = FALSE;
+	if (g_iso && OccludersGhosting() && SUCCEEDED(d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend)) && blend
+		&& SUCCEEDED(d->GetRenderState(D3DRS_ZWRITEENABLE, &write)) && write)
+	{
+		++g_ghostDraws;
+		// Its part below the player's feet first, solid: Vault 101's rooms are built of kit pieces whose one
+		// mesh is a wall and the floor before it, and a wall ghosted in front of the player took its floor
+		// along: black patches round the player that moved as the player walked (2026-12-16). Below the feet
+		// nothing hides the player from a camera above. The plane is the ceiling cut's (SetupCameraHook).
+		if (g_isoCamOn)
+		{
+			const NiFrustum& f = g_ringCam.frustum;
+			float plane[4] = { 0, -g_ringCam.up[2] * (f.top - f.bottom) / 2, -g_ringCam.dir[2] * (f.farPlane - f.nearPlane),
+				g_ghostFloorZ - g_ringCam.pos[2] - g_ringCam.dir[2] * f.nearPlane };
+			DWORD planes = 0, alphaTest = FALSE;
+			d->GetRenderState(D3DRS_CLIPPLANEENABLE, &planes);
+			d->GetRenderState(D3DRS_ALPHATESTENABLE, &alphaTest);
+			d->SetClipPlane(2, plane);
+			d->SetRenderState(D3DRS_CLIPPLANEENABLE, planes | D3DCLIPPLANE2);
+			d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+			d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_origDrawIndexed(d, type, base, minIndex, vertices, start, count);
+			d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+			d->SetRenderState(D3DRS_ALPHATESTENABLE, alphaTest);
+			d->SetRenderState(D3DRS_CLIPPLANEENABLE, planes);
+		}
+		d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		HRESULT result = g_origDrawIndexed(d, type, base, minIndex, vertices, start, count);
+		d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+		return result;
+	}
+	return g_origDrawIndexed(d, type, base, minIndex, vertices, start, count);
+}
+static HRESULT __stdcall DrawUPHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT count, const void* data, UINT stride)
+{
+	LiftCut lift(d, count);
+	return g_origDrawUP(d, type, count, data, stride);
+}
+static HRESULT __stdcall DrawIndexedUPHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT count,
+	const void* indices, D3DFORMAT format, const void* data, UINT stride)
+{
+	LiftCut lift(d, count);
+	return g_origDrawIndexedUP(d, type, minIndex, vertices, count, indices, format, data, stride);
+}
+
+// Called from Tick until the renderer exists. patch = false only logs what it found.
+static bool InstallRendererHook(bool patch)
+{
+	void*** renderer = *(void****)0x0108F048;
+	if (!renderer) return false;
+	void** vtable = *renderer;
+	void** device = *(void***)((UInt8*)renderer + 0x288);
+	UInt32 entry = (UInt32)vtable[0x63];
+	bool sane = entry > 0x00401000 && entry < 0x00D90000 && device && (UInt32)*device > 0x01200000;
+	Log("renderer %p vtable %p SetupCamera slot -> %08lX, device %p (vtable %p): %s", renderer, vtable, entry,
+		device, device ? *device : nullptr, sane ? "looks right" : "NOT as expected");
+	if (patch && sane && !g_origSetupCamera)
+	{
+		g_origSetupCamera = (SetupCamera_t)entry;
+		SafeWrite32((UInt32)&vtable[0x63], (UInt32)SetupCameraHook);
+		void** draw = (void**)*device;	// the device object's own vtable
+		g_origDraw = (DrawPrimitive_t)draw[81];
+		g_origDrawIndexed = (DrawIndexed_t)draw[82];
+		g_origDrawUP = (DrawUP_t)draw[83];
+		g_origDrawIndexedUP = (DrawIndexedUP_t)draw[84];
+		SafeWrite32((UInt32)&draw[81], (UInt32)DrawHook);
+		SafeWrite32((UInt32)&draw[82], (UInt32)DrawIndexedHook);
+		SafeWrite32((UInt32)&draw[83], (UInt32)DrawUPHook);
+		SafeWrite32((UInt32)&draw[84], (UInt32)DrawIndexedUPHook);
+		g_origStretchRect = (StretchRect_t)draw[34];
+		g_origSetRenderTarget = (SetRenderTarget_t)draw[37];
+		SafeWrite32((UInt32)&draw[34], (UInt32)StretchRectHook);
+		SafeWrite32((UInt32)&draw[37], (UInt32)SetRenderTargetHook);
+		g_origPresent = (Present_t)draw[17];
+		SafeWrite32((UInt32)&draw[17], (UInt32)PresentHook);
+		g_origSetVertexShader = (SetVertexShader_t)draw[92];
+		SafeWrite32((UInt32)&draw[92], (UInt32)SetVertexShaderHook);
+	}
+	return true;
+}
+
+// ---- player shots go to the chosen target ------------------------------------------
+// The game aims the player's shots along the camera, which in isometric view points at the ground.
+// Weapon fire creates its projectile through one call at 0x004BF017 to 0x007C9D80
+// (form, shooter, ?, ?, x, y, z, heading, pitch, ...; site and layout from Fallout3-FLOW, MIT).
+// While the game builds the player's projectile it turns it to the direction of the gun's muzzle
+// node and moves it to the muzzle: 0x007CA1C0, called once, from the projectile's set-up at
+// 0x007CDCA4 (this is the "steady 10 degrees" and the jitter measured on 2026-11-17, which come from
+// the arm's animation pose). The call is redirected so that, right after it, the shot is turned from
+// where it now starts to the target: the chosen bone for an aimed shot, else the chest.
+TESObjectREFR* g_playerTarget = nullptr;	// set by the combat code; null = leave the game's aim alone
+typedef void* (__cdecl* CreateProjectile_t)(UInt32, UInt32, UInt32, UInt32, float, float, float, float, float,
+	UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32);
+static bool g_steerShot = false;	// the projectile being created is the player's, to be steered at g_shotAim
+static float g_shotAim[3];
+
+static void __fastcall MuzzleAimHook(TESObjectREFR* projectile)
+{
+	((void (__fastcall*)(TESObjectREFR*))0x007CA1C0)(projectile);
+	if (!g_steerShot) return;
+	float dx = g_shotAim[0] - projectile->posX, dy = g_shotAim[1] - projectile->posY, dz = g_shotAim[2] - projectile->posZ;
+	static int shown = 0;
+	if (shown++ < 12) Log("    muzzle (%.0f %.0f %.0f), to the aim point %.0f across %.0f up", projectile->posX, projectile->posY, projectile->posZ, sqrtf(dx * dx + dy * dy), dz);
+	float lift;
+	projectile->rotZ = atan2f(dx, dy) + CombatShotDeflection(&lift);	// a rolled miss goes wide, and up close over the target
+	projectile->rotX = -atan2f(dz, sqrtf(dx * dx + dy * dy)) - lift;	// positive pitch looks down
+	// The visible bullet's node, built the way 0x007CA1C0 builds it: 0x00823930 makes a rotation
+	// matrix from (z, x, y) angles (thiscall, matrix in ECX), copied to the node's local rotation.
+	if (UInt8* node = SceneNode(projectile))
+	{
+		float m[9];
+		((void (__thiscall*)(float*, float, float, float))0x00823930)(m, projectile->rotZ, projectile->rotX, projectile->rotY);
+		memcpy(node + 0x34, m, sizeof(m));
+	}
+}
+
+static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2, UInt32 a3, float x, float y, float z,
+	float heading, float pitch, UInt32 a9, UInt32 a10, UInt32 a11, UInt32 a12, UInt32 a13, UInt32 a14, UInt32 a15)
+{
+	static int logged = 0;
+	bool mine = g_iso && g_playerTarget && shooter == (UInt32)PlayerCharacter::GetSingleton();
+	static TESObjectREFR* loggedFor = nullptr;	// the shot log starts again for each new target
+	if (mine && g_playerTarget != loggedFor) { loggedFor = g_playerTarget; logged = 0; }
+	if (mine)
+	{
+		g_shotAim[0] = g_playerTarget->posX;
+		g_shotAim[1] = g_playerTarget->posY;
+		g_shotAim[2] = g_playerTarget->posZ + kTargetHeight;
+		// A big body is aimed at higher: at the height of its bounding sphere's centre (scene node +0x20)
+		// when that is above a person's chest. Chest height is knee height for a Behemoth, and whole
+		// bursts went between its legs (2026-11-23). Never lower than the chest: for people the sphere's
+		// centre is about 58 up, and shots at that height stopped in the crates and shelves beside the
+		// target (0 hits in 11 in the Super-Duper Mart). Only the height is taken: at arm's length the
+		// centre itself can lie almost on the muzzle, and a direction taken from that is noise.
+		UInt8* targetNode = SceneNode(g_playerTarget);
+		float* body = targetNode ? *(float**)(targetNode + 0x20) : nullptr;
+		// A creature is aimed at its sphere's centre whatever the height: a radroach lies under 40 high, and
+		// shots at chest height went over its back (5 on target, none hit, at Butch's mother, 2026-11-24).
+		bool creature = g_playerTarget->baseForm && g_playerTarget->baseForm->typeID == kFormType_Creature;
+		if (body && (creature ? body[3] > 5 : body[3] > 20 && body[2] > g_shotAim[2])) g_shotAim[2] = body[2];
+		// A thing (CombatShootThing) at the middle of what is drawn: the Brain's jar stands on a pedestal.
+		bool thing = !creature && !(g_playerTarget->baseForm && g_playerTarget->baseForm->typeID == kFormType_NPC);
+		if (body && thing) memcpy(g_shotAim, body, 12);
+		// And at its spine bone when it has one: a radroach's hit shape is a few units thick, and shots through
+		// the middle of its sphere from above passed it on the bed in Butch's quarters (2026-11-24).
+		UInt8* spine = creature ? FindBone(targetNode, "Bip01 Spine") : nullptr;
+		if (spine) memcpy(g_shotAim, spine + 0x8C, 12);
+		bool aimed = CombatAimPoint(g_shotAim);	// an aimed shot: at the body part's bone
+		if (logged < 12)
+		{
+			PlayerCharacter* me = PlayerCharacter::GetSingleton();
+			Log("  projectile: player's shot%s, aim point (%.0f %.0f %.0f), player (%.0f %.0f %.0f), target feet (%.0f %.0f %.0f) radius %.0f", aimed ? ", aimed at a bone" : "",
+				g_shotAim[0], g_shotAim[1], g_shotAim[2], me->posX, me->posY, me->posZ, g_playerTarget->posX, g_playerTarget->posY, g_playerTarget->posZ, body ? body[3] : 0);
+		}
+	}
+	else if (g_iso)
+	{
+		float lift;
+		heading += CombatEnemyShot((TESObjectREFR*)shooter, &lift);	// enemies' shots are rolled too (Fallout 1's rules)
+		pitch -= lift;
+	}
+	g_steerShot = mine;
+	// A round the roll calls a hit, at a person or creature, goes the way V.A.T.S. sends its hits: arg 10 the
+	// target, arg 11 "always hit" (as Fire, 0x004BE1A0, passes them), so the first thing its ray meets counts
+	// as the target. Rounds the roll called hits did no harm when the muzzle's line, lower and beside the
+	// chest line the aim check tests, met a ledge's edge first (an alien above the Weapons Lab, 2026-11-26).
+	TESObjectREFR* target = g_playerTarget;
+	if (mine && target && target->baseForm && (target->baseForm->typeID == kFormType_NPC || target->baseForm->typeID == kFormType_Creature) && CombatShotOnTarget())
+	{
+		a10 = (UInt32)target;
+		a11 = 1;
+	}
+	void* projectile = ((CreateProjectile_t)0x007C9D80)(form, shooter, a2, a3, x, y, z, heading, pitch, a9, a10, a11, a12, a13, a14, a15);
+	g_steerShot = false;
+	if (mine && projectile && logged++ < 12)
+	{
+		TESObjectREFR* p = (TESObjectREFR*)projectile;
+		Log("    starts at (%.0f %.0f %.0f), heading %.3f pitch %.3f", p->posX, p->posY, p->posZ, p->rotZ, p->rotX);
+		// What the engine's ray hit: a hitscan round (5.56 and the like) decides its hit at creation, from the
+		// muzzle, before the tracer is pushed out ("starts at" above). Projectile +0xCC = the range left to
+		// the hit, +0x80 = its first impact { ref, point } (layouts from f3_decomp, checked on this exe).
+		UInt8* impact = *(UInt8**)((UInt8*)p + 0x80);
+		TESObjectREFR* struck = impact ? *(TESObjectREFR**)impact : nullptr;
+		float* at = impact ? (float*)(impact + 4) : nullptr;
+		Log("    %s; hit range %.0f, impact on %08lX %s at (%.0f %.0f %.0f)", a11 ? "always hit" : "on its own",
+			*(float*)((UInt8*)p + 0xCC), struck ? struck->refID : 0, struck ? RefName(struck) : (impact ? "(the world)" : "none"),
+			at ? at[0] : 0.0f, at ? at[1] : 0.0f, at ? at[2] : 0.0f);
+	}
+	return projectile;
+}
+
+// ---- the player's line of sight starts at the player's eyes --------------------------------------------
+// GetLOS with the player as subject (handler 0x00515850) casts its rays from the world camera's position,
+// set at 0x005159F8 by a call to 0x00469050 (thiscall, the ray query and one NiPoint3*). In the iso view
+// the camera stands outside the roof, so every "Player.GetLOS" indoors was 0: Those!'s script never saw
+// Fred Wilks's body a few steps away (Grayditch, 2026-12-03; 1 with the mode off). The start is moved to
+// the player's eyes, at the height Actor::LineOfSight uses for the player (0x6FA060, or 0x6FB050 sneaking);
+// the rest (on-screen test, three target heights, fallback) is the game's (from f3_decomp, checked on this exe).
+static void __fastcall LosOriginHook(void* query, void*, const float* origin)
+{
+	float eye[3];
+	if (g_iso)
+	{
+		UInt8* p = *(UInt8**)0x0107A104;
+		const float* pos = (const float*)(p + 0x2C);
+		bool sneak = ((bool (__thiscall*)(void*))0x0045C200)(p);
+		float h = sneak ? ((float (__thiscall*)(void*, bool))0x006FB050)(p, true) : ((float (__thiscall*)(void*))0x006FA060)(p);
+		eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2] + h;
+		origin = eye;
+	}
+	((void (__thiscall*)(void*, const float*))0x00469050)(query, origin);
+}
+
+static void InstallProjectileHook()
+{
+	if (*(UInt8*)0x005159F8 == 0xE8 && 0x005159F8 + 5 + *(SInt32*)0x005159F9 == 0x00469050) WriteRelCall(0x005159F8, (UInt32)LosOriginHook);
+	else Log("line-of-sight hook NOT installed: unexpected code at 005159F8");
+	// expected: call 007C9D80, and call 007CA1C0
+	if (*(UInt8*)0x004BF017 != 0xE8 || 0x004BF017 + 5 + *(SInt32*)0x004BF018 != 0x007C9D80
+		|| *(UInt8*)0x007CDCA4 != 0xE8 || 0x007CDCA4 + 5 + *(SInt32*)0x007CDCA5 != 0x007CA1C0)
+	{
+		Log("projectile hook NOT installed: unexpected code at 004BF017 or 007CDCA4");
+		return;
+	}
+	WriteRelCall(0x004BF017, (UInt32)CreateProjectileHook);
+	WriteRelCall(0x007CDCA4, (UInt32)MuzzleAimHook);
+}
+
+// ---- actors in the player's cell (spike S4) ----------------------------------
+// Nearest first: the actors the game runs in full detail, indoors only those in the player's cell.
+#include <algorithm>
+std::vector<TESObjectREFR*> NearbyActors()
+{
+	// The game's own list of actors it runs in full detail, which is everyone near the player whatever
+	// cell they stand in: the process manager at 0x0107C0A0, list at +0x80, each node { actor, next }
+	// (layout from ButcherPeteFOSE's GameAPI.h). Outdoors the player's own cell is often not enough.
+	std::vector<TESObjectREFR*> actors;
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	if (!player || !player->parentCell) return actors;
+	struct Node { TESObjectREFR* actor; Node* next; };
+	// Each interior has its own coordinates: a Sentry Bot still run in full detail in the launch platform
+	// base read as 1500 away in the satellite tower, joined the fight there and crashed the game on its
+	// turn, twice at the same turn (2026-11-25). Indoors the player's own cell only; outdoors no interior.
+	auto interior = [](TESObjectCELL* cell) { return (*(UInt32*)((UInt8*)cell + 0x24) & 1) != 0; };
+	bool inside = interior(player->parentCell);
+	int guard = 0;
+	for (Node* node = (Node*)(0x0107C0A0 + 0x80); node && guard < 400 && !IsBadReadPtr(node, 8); node = node->next, ++guard)
+	{
+		TESObjectREFR* ref = node->actor;
+		if (!ref || ref == player || IsBadReadPtr(ref, 0x60) || !ref->baseForm || !ref->parentCell || IsBadReadPtr(ref->parentCell, 0x28)) continue;
+		if (inside ? ref->parentCell != player->parentCell : interior(ref->parentCell)) continue;
+		if (ref->baseForm->typeID == kFormType_NPC || ref->baseForm->typeID == kFormType_Creature)
+			actors.push_back(ref);
+	}
+	auto distance2 = [player](const TESObjectREFR* r) {
+		float dx = r->posX - player->posX, dy = r->posY - player->posY, dz = r->posZ - player->posZ;
+		return dx * dx + dy * dy + dz * dz;
+	};
+	std::sort(actors.begin(), actors.end(),
+		[&](const TESObjectREFR* a, const TESObjectREFR* b) { return distance2(a) < distance2(b); });
+	return actors;
+}
+
+// What an actor is doing right now (spike S6). BaseProcess virtual 248 (vtable +0x3E0) is
+// GetAnimAction; the slot was counted in ButcherPeteFOSE's header and cross-checked against three
+// offsets FLOW documents (0x400, 0x408, 0x450). The process pointer is at actor +0x60.
+int AnimAction(TESObjectREFR* actor)
+{
+	void** process = *(void***)((UInt8*)actor + 0x60);
+	if (!process) return -2;
+	return ((SInt16 (__thiscall*)(void*))(*(void***)process)[0x3E0 / 4])(process);
+}
+
+// "!actions N": for N seconds, log every change of animation action for the player and the three
+// nearest actors. Called every frame from the camera hook.
+static DWORD g_actionsUntil = 0;
+static void ActionsFrame()
+{
+	if (!g_actionsUntil) return;
+	if (GetTickCount() >= g_actionsUntil) { g_actionsUntil = 0; return; }
+	static std::map<TESObjectREFR*, int> last;
+	std::vector<TESObjectREFR*> actors = NearbyActors();
+	if (actors.size() > 3) actors.resize(3);
+	actors.push_back(PlayerCharacter::GetSingleton());
+	for (TESObjectREFR* a : actors)
+	{
+		int action = AnimAction(a);
+		auto it = last.find(a);
+		if (it == last.end() || it->second != action)
+			Log("  action %08lX: %d -> %d", a->refID, it == last.end() ? -9 : it->second, action);
+		last[a] = action;
+	}
+}
+
+// Tracking: once a second, how far each of the nearest actors moved and the player's health candidates.
+static DWORD g_trackUntil = 0, g_trackNext = 0;
+static std::map<TESObjectREFR*, std::vector<float>> g_trackLast;
+
+static void TrackTick()
+{
+	if (!g_trackUntil || GetTickCount() < g_trackNext) return;
+	g_trackNext += 1000;
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	std::string line;
+	char buf[64];
+	std::vector<TESObjectREFR*> actors = NearbyActors();
+	for (size_t i = 0; i < actors.size() && i < 5; ++i)
+	{
+		TESObjectREFR* a = actors[i];
+		std::vector<float>& last = g_trackLast[a];
+		float moved = last.empty() ? 0 : sqrtf((a->posX - last[0]) * (a->posX - last[0]) + (a->posY - last[1]) * (a->posY - last[1]));
+		last = { a->posX, a->posY };
+		sprintf(buf, "%08lX moved %4.0f hp %4.0f  ", a->refID, moved, ((Actor*)a)->avOwner.Fn_03((void*)16));
+		line += buf;
+	}
+	// ActorValueOwner's 4th virtual (FOSE's Fn_03) returns the current value; 16 is Health.
+	// Checked in game 2026-11-17: it fell as raiders hit the player.
+	Log("  track: %s| player hp %.0f at (%.0f %.0f)", line.c_str(), player->avOwner.Fn_03((void*)16), player->posX, player->posY);
+	if (GetTickCount() >= g_trackUntil) g_trackUntil = 0;
+}
+
+// Game-side switches isometric mode needs. Console lines, so call from the tick only.
+static void IsoSetup()
+{
+	static const char* lines[] = {
+		"DisableMouse",			// FOSE: the mouse no longer turns the player
+		"DisableControl 4",		// Attack: clicks are orders, the plugin presses Attack itself
+		"DisableControl 12",	// Jump: Space ends the turn
+		"DisableControl 13",	// Toggle POV: first person makes no sense here
+		"DisableControl 6",		// Aim: the right button opens the aimed-shot panel instead
+		"DisableControl 16",	// VATS: the turn-based fight and its aimed shots stand in for it
+		"DisableControl 1",		// Backward, Strafe Left, Strafe Right: S, A and D turn the player to a
+		"DisableControl 2",		// screen direction and walk forward instead (KeyWalk)
+		"DisableControl 3",
+		"SetNumericGameSetting fAutoAimMaxDegrees 0",	// auto-aim bends shots toward the camera's idea of a target
+		"SetNumericGameSetting fAutoAimMaxDistance 0",
+		"SetNumericGameSetting fAutoAimScreenPercentage 0",
+	};
+	for (const char* line : lines) RunConsoleLine(line);
+}
+
+// ---- the mode: settings, switching on and off, per-cell setup -----------------------
+struct IsoConfig
+{
+	bool enabled, classicLook;
+	float yaw, pitch, distance, width, interiorDistance, interiorWidth, cutHeight;
+	float zoomMin, zoomMax, zoomStep;
+	int ambient[3];
+	float fogNear, fogFar;
+	int keyToggle, keyFirstPerson, keyLeft, keyRight, keyHighlight, keyZoomIn, keyZoomOut, keyMinimap;
+};
+static IsoConfig g_config;
+static bool g_wantIso = false;		// what the player asked for (ini, then the toggle key)
+static bool g_fpNavMode = false;	// true when switched into first person for tight-area navigation
+static bool g_introRunning = false;	// opening quests CG00..CG03 still running
+static bool g_mapMouse = false;
+static bool g_lockKeys = false;
+static bool g_attackBlocked = true;
+static bool g_forwardHeld = false;
+static void* g_setupCell = nullptr;	// the cell the camera and light are currently set up for
+// Interior lighting data we changed, with the original values. A cell has its own block (+0x44) and
+// may also point at a shared lighting template (+0xD8, same layout at template +0x18); which of the two
+// the renderer uses was not worked out, so both are changed and both are put back.
+struct SavedLight { UInt8* data; UInt8 ambient[3]; UInt8 fogColour[3]; float fog[2]; };
+static SavedLight g_savedLights[2];
+static int g_numSavedLights = 0;
+
+// A DirectInput scan code (FOSE's and the Mod Configuration Menu's key numbers; 256 and up are the mouse
+// buttons) as the Windows key code GetAsyncKeyState takes. 0 = no key.
+static int VkFromScan(int scan)
+{
+	static const int mouse[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+	if (scan >= 256) return scan < 261 ? mouse[scan - 256] : 0;
+	int vk = scan > 0 ? (int)MapVirtualKeyA(scan & 0x80 ? 0xE000 | (scan & 0x7F) : scan, MAPVK_VSC_TO_VK_EX) : 0;
+	switch (vk)	// either Alt, Ctrl or Shift will do
+	{
+	case VK_LMENU: case VK_RMENU: return VK_MENU;
+	case VK_LCONTROL: case VK_RCONTROL: return VK_CONTROL;
+	case VK_LSHIFT: case VK_RSHIFT: return VK_SHIFT;
+	}
+	return vk;
+}
+
+// reload: the ini changed while the game runs (WatchConfig). The camera's turn, F8's on/off and N's map stay
+// as the player left them unless their own settings changed.
+static void LoadConfig(bool reload = false)
+{
+	std::string path = g_gameDir + "Data\\FOSE\\Plugins\\isometric.ini";
+	auto num = [&](const char* section, const char* key, float fallback) {
+		char buf[32], def[32];
+		sprintf(def, "%g", fallback);
+		GetPrivateProfileStringA(section, key, def, buf, sizeof(buf), path.c_str());
+		return (float)atof(buf);
+	};
+	// [Hotkeys] holds scan codes, as the Mod Configuration Menu writes them; an ini from before 0.1.6 has
+	// [Keys] in Windows key codes instead.
+	auto key = [&](const char* name, int vk) {
+		int scan = (int)num("Hotkeys", name, -1);
+		return scan >= 0 ? VkFromScan(scan) : (int)num("Keys", name, (float)vk);
+	};
+	IsoConfig before = g_config;
+	g_config.enabled = num("General", "Enabled", 1) != 0;
+	g_maxFps = (int)num("General", "MaxFPS", 60);
+	if (g_maxFps != 0) g_maxFps = (std::max)(30, g_maxFps);
+	g_config.yaw = num("Camera", "Yaw", 45);
+	g_config.pitch = num("Camera", "Pitch", 30);
+	char view[32];
+	GetPrivateProfileStringA("Camera", "View", "Trimetric", view, sizeof(view), path.c_str());
+	// The camera add-ons are small inis of their own next to this one: while one is there, its View wins,
+	// the later one in this list over the earlier. The trimetric camera of 0.1.3 and 0.1.4 (the default since
+	// 0.1.5), and since 0.1.5 the square isometric view of 0.1 to 0.1.4.
+	for (const char* addOn : { "isometric_trimetric.ini", "isometric_square.ini" })
+	{
+		char found[32];
+		GetPrivateProfileStringA("Camera", "View", view, found, sizeof(found), (g_gameDir + "Data\\FOSE\\Plugins\\" + addOn).c_str());
+		strcpy_s(view, found);
+	}
+	if (_stricmp(view, "Trimetric") == 0)
+	{
+		// Fallout 1 and 2's own camera, from the 3ds Max setup their art was rendered with (Vault-Tec Labs,
+		// "Generating images in 3ds Max"): orthographic, turned 30 degrees, tilted asin(cos 30 / 2) = 25.659.
+		g_config.yaw = 30;
+		g_config.pitch = asinf(0.8660254f / 2) * 180 / 3.14159265f;
+	}
+	g_config.distance = num("Camera", "Distance", 4000);
+	g_config.width = num("Camera", "Width", 1600);
+	g_config.interiorDistance = num("Camera", "InteriorDistance", 1500);
+	g_config.interiorWidth = num("Camera", "InteriorWidth", 1500);
+	g_config.cutHeight = num("Camera", "CutHeight", 160);
+	g_config.zoomMin = (std::max)(0.4f, (std::min)(1.0f, num("Camera", "ZoomMin", 0.78f)));
+	g_config.zoomMax = (std::max)(1.0f, (std::min)(2.5f, num("Camera", "ZoomMax", 1.45f)));
+	if (g_config.zoomMax < g_config.zoomMin) g_config.zoomMax = g_config.zoomMin;
+	g_config.zoomStep = (std::max)(0.02f, (std::min)(0.25f, num("Camera", "ZoomStep", 0.08f)));
+	g_roofCut = g_config.cutHeight;
+	g_config.ambient[0] = (int)num("Interior", "AmbientRed", 150);
+	g_config.ambient[1] = (int)num("Interior", "AmbientGreen", 140);
+	g_config.ambient[2] = (int)num("Interior", "AmbientBlue", 125);
+	g_config.fogNear = num("Interior", "FogNear", 20000);
+	g_config.fogFar = num("Interior", "FogFar", 60000);
+	g_fadeIndoors = num("Camera", "FadeIndoors", 1) != 0;
+	g_config.classicLook = num("Camera", "ClassicLook", 1) != 0;
+	g_config.keyToggle = key("Toggle", VK_F8);
+	g_config.keyFirstPerson = key("FirstPerson", 0x46);
+	g_config.keyLeft = key("RotateLeft", VK_LEFT);
+	g_config.keyRight = key("RotateRight", VK_RIGHT);
+	g_config.keyHighlight = key("Highlight", VK_MENU);
+	g_config.keyZoomIn = key("ZoomIn", VK_OEM_PLUS);
+	g_config.keyZoomOut = key("ZoomOut", VK_OEM_MINUS);
+	g_config.keyMinimap = key("Minimap", 'N');
+	static bool mapShow;	// Show as last read
+	bool show = num("Minimap", "Show", 1) != 0;
+	if (!reload || show != mapShow) g_minimap = show;
+	mapShow = show;
+	g_minimapRange = (std::max)(500.0f, num("Minimap", "Range", 3000));
+	g_questLog = num("Minimap", "QuestLog", 1) != 0;
+	if (!reload || g_config.yaw != before.yaw || g_config.pitch != before.pitch)
+	{
+		g_isoYaw = g_config.yaw;
+		g_isoPitch = g_config.pitch;
+	}
+	if (!reload) g_wantIso = g_config.enabled;	// Enabled is about loading a game
+	g_floatText = num("Interface", "FloatText", 1) != 0;
+	CombatLoadRules(path.c_str());
+	Log("config: enabled %d, yaw %.0f pitch %.0f, outdoors %.0f/%.0f, indoors %.0f/%.0f cut %.0f, zoom %.2f..%.2f", g_config.enabled,
+		g_config.yaw, g_config.pitch, g_config.distance, g_config.width, g_config.interiorDistance,
+		g_config.interiorWidth, g_config.cutHeight, g_config.zoomMin, g_config.zoomMax);
+}
+
+static void NudgeZoom(float notches)
+{
+	g_zoomTarget = StepZoom(g_zoomTarget, g_config.zoomStep, notches, g_config.zoomMin, g_config.zoomMax);
+	Log("camera: zoom %.2fx (target width %.0f)", g_zoomTarget, g_isoBaseWidth * g_zoomTarget);
+}
+
+void IsoToggleFirstPerson(bool fromButton)
+{
+	if (g_wantIso)
+	{
+		g_wantIso = false;
+		g_fpNavMode = true;
+		Log("mode: switched to first-person navigation (%s)", fromButton ? "HUD button" : "hotkey");
+	}
+	else
+	{
+		g_wantIso = true;
+		g_fpNavMode = false;
+		Log("mode: returning to isometric (%s)", fromButton ? "HUD button" : "hotkey");
+	}
+}
+
+bool IsoFirstPersonHint()
+{
+	return !g_iso && g_fpNavMode && !g_introRunning;
+}
+
+bool HighlightKeyHeld()
+{
+	return GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(g_config.keyHighlight) & 0x8000) != 0;
+}
+
+static void RestoreCellLight()
+{
+	for (int i = 0; i < g_numSavedLights; ++i)
+	{
+		SavedLight& l = g_savedLights[i];
+		memcpy(l.data, l.ambient, 3);
+		memcpy(l.data + 8, l.fogColour, 3);
+		*(float*)(l.data + 12) = l.fog[0];
+		*(float*)(l.data + 16) = l.fog[1];
+	}
+	g_numSavedLights = 0;
+}
+
+static void BrightenLight(UInt8* data)
+{
+	SavedLight& l = g_savedLights[g_numSavedLights++];
+	l.data = data;
+	memcpy(l.ambient, data, 3);
+	memcpy(l.fogColour, data + 8, 3);
+	l.fog[0] = *(float*)(data + 12);
+	l.fog[1] = *(float*)(data + 16);
+	Log("mode:   light was ambient %d %d %d, fog %.0f to %.0f", data[0], data[1], data[2], l.fog[0], l.fog[1]);
+	for (int i = 0; i < 3; ++i) data[i] = (UInt8)g_config.ambient[i];
+	memset(data + 8, 0, 3);	// fog colour is also what shows outside the rooms: black, as in Fallout 1 and 2
+	*(float*)(data + 12) = g_config.fogNear;
+	*(float*)(data + 16) = g_config.fogFar;
+}
+
+// Classic wasteland colour grading (IsoLookIMAD, local id 0x807 in Isometric.esp): desaturated cool-grey
+// look outdoors, removing Fallout 3's green-yellow tint while keeping interiors and menus untouched.
+static UInt32 g_lookImad = 0;
+static bool g_lookOn = false;
+static UInt32 FindLookImad()
+{
+	if (g_lookImad) return g_lookImad;
+	for (UInt32 index = 1; index < 0xFF; ++index)
+	{
+		TESForm* sh = LookupFormByID((index << 24) | 0x800);
+		TESForm* im = LookupFormByID((index << 24) | 0x807);
+		if (sh && sh->typeID == kFormType_EffectShader && im && im->typeID == kFormType_ImageSpaceModifier)
+		{
+			g_lookImad = (index << 24) | 0x807;
+			Log("mode: classic look IMAD found (%08X)", g_lookImad);
+			return g_lookImad;
+		}
+	}
+	return 0;
+}
+// IsoPluginRunning (GLOB, local id 0x808 in Isometric.esp) is set every frame: the ESP's IsoCheckQuest clears
+// it every 8 seconds and warns the player when it stays clear, as when the game was started without FOSE.
+static void MarkRunning()
+{
+	static TESForm* glob = nullptr;
+	static DWORD searched = 0;
+	if (!glob)
+	{
+		if (GetTickCount() - searched < 2000) return;	// the ESP is not active: look again now and then
+		searched = GetTickCount();
+		for (UInt32 index = 1; index < 0xFF && !glob; ++index)
+		{
+			TESForm* sh = LookupFormByID((index << 24) | 0x800);
+			TESForm* g = LookupFormByID((index << 24) | 0x808);
+			if (sh && sh->typeID == kFormType_EffectShader && g && g->typeID == kFormType_Global) glob = g;
+		}
+		if (!glob) return;
+		Log("mode: IsoPluginRunning found (%08X)", glob->refID);
+	}
+	static_cast<TESGlobal*>(glob)->data = 1;
+}
+static void ApplyLook(bool on)
+{
+	UInt32 id = on ? FindLookImad() : g_lookImad;
+	if (!id || on == g_lookOn) return;
+	char line[32];
+	// Always remove first: Fallout 3 keeps active IMADs across door/coc loading screens, so a second
+	// "imod" without "rimod" would stack the effect (2x, 3x...) on every cell transition.
+	sprintf(line, "rimod %08X", id);
+	RunConsoleLine(line);
+	if (on)
+	{
+		sprintf(line, "imod %08X", id);
+		RunConsoleLine(line);
+	}
+	g_lookOn = on;
+	Log("mode: classic look %s", on ? "on" : "off");
+}
+
+// Camera and light for the cell the player is in: indoors gets the ceiling cut, the close camera and
+// brighter ambient light with the fog pushed away; outdoors gets the wide view and classic colour grading.
+// Cell layout (ButcherPeteFOSE): flags +0x24, bit 0 = interior; lighting data pointer +0x44.
+// Returns whether the cell counts as an interior.
+static bool ApplyCellSettings(UInt8* cell)
+{
+	RestoreCellLight();
+	UInt8* light = *(UInt8**)(cell + 0x44);
+	bool interior = (*(UInt32*)(cell + 0x24) & 1) && light;
+	if (interior)
+	{
+		BrightenLight(light);
+		if (UInt8* lightTemplate = *(UInt8**)(cell + 0xD8)) BrightenLight(lightTemplate + 0x18);
+	}
+	g_isoDistance = interior ? g_config.interiorDistance : g_config.distance;
+	g_isoBaseWidth = interior ? g_config.interiorWidth : g_config.width;
+	g_isoOrthoWidth = g_isoBaseWidth * g_zoomFactor;
+	g_isoCutHeight = interior ? g_config.cutHeight : 0;
+	ApplyLook(g_config.classicLook && !interior);
+	return interior;
+}
+
+// The Mod Configuration Menu (FO3MCM, Nexus Mods, Fallout 3, mod 27695) writes isometric.ini while the game
+// runs, and so can anyone with a text editor: read it again when it changes, and redo the current cell's setup.
+static void WatchConfig()
+{
+	static DWORD checkedAt = 0;
+	static FILETIME written = {};
+	if (GetTickCount() - checkedAt < 1000) return;
+	checkedAt = GetTickCount();
+	WIN32_FILE_ATTRIBUTE_DATA info;
+	if (!GetFileAttributesExA((g_gameDir + "Data\\FOSE\\Plugins\\isometric.ini").c_str(), GetFileExInfoStandard, &info)) return;
+	bool first = !written.dwLowDateTime && !written.dwHighDateTime;
+	if (CompareFileTime(&info.ftLastWriteTime, &written) == 0) return;
+	written = info.ftLastWriteTime;
+	if (first) return;
+	Log("config: isometric.ini changed, reading it again");
+	LoadConfig(true);
+	g_zoomTarget = (std::max)(g_config.zoomMin, (std::min)(g_config.zoomMax, g_zoomTarget));
+	if (g_iso && g_setupCell) ApplyCellSettings((UInt8*)g_setupCell);
+}
+
+static void SetupForCell(PlayerCharacter* player)
+{
+	UInt8* cell = (UInt8*)player->parentCell;
+	if (cell == g_setupCell) return;
+	static bool wasInterior = false;
+	bool border = g_setupCell && !wasInterior && !(*(UInt32*)(cell + 0x24) & 1);
+	g_setupCell = cell;
+	ExploreReset();
+	MinimapReset();
+	if (border) return;	// walked over a cell border outdoors: same view and zoom, and a walk in progress goes on
+	CombatLeftCell();	// into or out of an interior with no loading screen (moveto, some doors): the fight stays behind
+	ClearGoal();
+	bool interior = wasInterior = ApplyCellSettings(cell);
+	Log("mode: set up for an %s cell; player at (%.0f %.0f %.0f)", interior ? "interior" : "exterior",
+		player->posX, player->posY, player->posZ);
+	Log("mode:   cell %08X", ((TESForm*)player->parentCell)->refID);
+}
+
+static void IsoSetup();
+
+// The game's own frustum (perspective), kept so the picture can be put back when the mode goes off:
+// the engine does not rewrite it every frame.
+static UInt8 g_savedFrustum[0x1C];
+static bool g_haveSavedFrustum = false;
+
+static void IsoOn(PlayerCharacter* player)
+{
+	if (UInt8* camera = WorldCamera())
+	{
+		memcpy(g_savedFrustum, camera + 0xDC, sizeof(g_savedFrustum));
+		g_haveSavedFrustum = true;
+	}
+	g_iso = true;
+	g_fpNavMode = false;
+	g_setupCell = nullptr;
+	IsoSetup();
+	g_attackBlocked = true;
+	g_mapMouse = false;
+	g_lockKeys = false;
+	// The engine's own first/third-person switch (found with "!watchplayer 5A8": it writes the
+	// wanted-state byte at +0x5AA; the camera update then sets bThirdPerson). 0 = third person.
+	((bool (__thiscall*)(PlayerCharacter*, char))0x00775430)(player, 0);
+	Log("mode: on");
+}
+
+// The terrain LOD (scene root > "LODRoot" > "LandLOD") left out of the drawing while the mode is on. Its coarse
+// slopes lie under the real ground, except in a steep canyon: in The Pitt's they stood between the camera and
+// the player as striped walls (2026-11-25). An isometric view never reaches past the loaded cells, where it is
+// needed. Only a flag the mode set itself is cleared again (flag bit 0 of the node, as "!occ" uses it).
+static UInt8* ChildNamed(UInt8* node, const char* name)
+{
+	if (!node || IsBadReadPtr(node, 0xA8)) return nullptr;
+	UInt8** children = *(UInt8***)(node + 0xA0);
+	for (UInt16 i = 0, n = *(UInt16*)(node + 0xA6); children && i < n; ++i)
+	{
+		const char* own = children[i] && !IsBadReadPtr(children[i], 0x10) ? *(const char**)(children[i] + 8) : nullptr;
+		if (own && !IsBadStringPtrA(own, 64) && !strcmp(own, name)) return children[i];
+	}
+	return nullptr;
+}
+static void HideLandLod(bool hide)
+{
+	static UInt8* hidden = nullptr;
+	if (!hide)
+	{
+		if (hidden && !IsBadReadPtr(hidden, 0x34)) *(UInt32*)(hidden + 0x30) &= ~1u;
+		hidden = nullptr;
+		return;
+	}
+	UInt8* lod = ChildNamed(ChildNamed(*(UInt8**)0x0116EFB8, "LODRoot"), "LandLOD");
+	if (!lod || (*(UInt32*)(lod + 0x30) & 1)) return;	// gone, or already left out (by the mode, or by the game)
+	*(UInt32*)(lod + 0x30) |= 1;
+	if (lod != hidden) Log("mode: terrain LOD left out of the drawing");
+	hidden = lod;
+}
+
+// shortcut: combat styles on enemies stay changed until the game restarts or cells reload.
+static void IsoOff(PlayerCharacter* player)
+{
+	CombatStop();
+	OutlineOffNow();
+	ApplyLook(false);
+	RestoreCellLight();
+	float none[3] = {};
+	OccludersUpdate(nullptr, none, false);	// draw everything again
+	HideLandLod(false);
+	RoofCut(false);
+	g_wantForward = false;
+	if (g_forwardHeld)
+	{
+		g_forwardHeld = false;
+		RunConsoleLine("ReleaseKey 17");
+	}
+	g_iso = false;
+	UInt8* hud = *(UInt8**)0x010762B4;
+	Tile* crosshair = hud ? *(Tile**)(hud + 0x12C) : nullptr;
+	if (crosshair) CALL_MEMBER_FN(crosshair, SetFloatValue)(0xFA3, 1.0f, true);
+	if (player) ((bool (__thiscall*)(PlayerCharacter*, char))0x00775430)(player, 1);	// 1 = first person
+	if (UInt8* camera = WorldCamera())
+		if (g_haveSavedFrustum) memcpy(camera + 0xDC, g_savedFrustum, sizeof(g_savedFrustum));
+	g_setupCell = nullptr;
+	g_isoCutHeight = 0;
+	g_isoBaseWidth = 0;
+	g_isoOrthoWidth = 0;
+	ClearGoal();
+	ExploreReset();
+	MinimapReset();
+	HudText(0, "");
+	HudText(1, "");
+	for (const char* line : {
+		"EnableMouse",
+		"EnableControl 1", "EnableControl 2", "EnableControl 3", "EnableControl 4",
+		"EnableControl 6", "EnableControl 12", "EnableControl 13", "EnableControl 16",
+		"SetNumericGameSetting fAutoAimMaxDegrees 20",
+		"SetNumericGameSetting fAutoAimMaxDistance 2000",
+		"SetNumericGameSetting fAutoAimScreenPercentage -0.6",
+	})
+		RunConsoleLine(line);
+	g_attackBlocked = false;
+	g_mapMouse = false;
+	g_lockKeys = false;
+	Log("mode: off (first person)");
+}
+
+// Shadows fade out from fShadowLODStartFade units off the camera (the game's shadow slider: 460 in the
+// user's prefs, held to at most fShadowLODMaxStartFade, 1000). The camera stands 1500 off indoors and
+// 4000 outdoors, so no shadow was ever drawn (user, 2026-12-16). While the mode is on both are pushed past
+// the camera's distance; put back when it goes off.
+static void ShadowFade(bool iso)
+{
+	static Setting* start = nullptr, *most = nullptr;
+	static float startWas = 0, mostWas = 0;
+	static bool saved = false;
+	if ((!start && !GetIniSetting("fShadowLODStartFade:Display", &start)) || (!most && !GetIniSetting("fShadowLODMaxStartFade:Display", &most))) return;
+	if (iso)
+	{
+		if (!saved) { startWas = start->data.f; mostWas = most->data.f; saved = true; Log("shadows: fade from %.0f (most %.0f) while the mode is on", g_isoDistance + 1500, mostWas); }
+		float want = g_isoDistance + 1500;
+		most->data.f = (std::max)(want, mostWas);
+		start->data.f = (std::max)(want, startWas);
+	}
+	else if (saved)
+	{
+		start->data.f = startWas;
+		most->data.f = mostWas;
+		saved = false;
+	}
+}
+
+// Bone LOD goes by the distance from the camera too (0x007348D0, every high-process actor each frame):
+// distance * 12 / (iBoneLODDistMult * fLODFadeOutMultActors), and at 8 no bone is updated any more. With
+// the camera 4000 back that came at 4000 (the user's fLODFadeOutMultActors 6): people on the upper part of
+// the screen slid along frozen, more of them zoomed out (user, 2026-12-17). While the mode is on the
+// multiplier (the Setting at 0x00F5E38C, read only at 0x007349A3) is 100 times the game's.
+static void BoneLod(bool iso)
+{
+	static SInt32 was = 0;
+	SInt32* mult = (SInt32*)0x00F5E38C;
+	if (iso && !was) { was = *mult; *mult = was * 100; Log("actors: bone LOD multiplier %ld while the mode is on (was %ld)", *mult, was); }
+	else if (!iso && was) { *mult = was; was = 0; }
+}
+
+// Timer tick: the toggle key, first-person nav key, switching on after a load, per-cell setup, camera rotation & zoom.
+static void ModeTick()
+{
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	bool inGame = player && player->parentCell && !MenuVisible(kMenuType_Start) && !MenuVisible(kMenuType_Loading);
+	bool focused = GetForegroundWindow() == g_hwnd;
+	static bool toggleWas = false, fpWas = false, leftWas = false, rightWas = false, zinWas = false, zoutWas = false, mapWas = false;
+	bool toggle = focused && (GetAsyncKeyState(g_config.keyToggle) & 0x8000);
+	bool fp = focused && (GetAsyncKeyState(g_config.keyFirstPerson) & 0x8000);
+	bool left = focused && (GetAsyncKeyState(g_config.keyLeft) & 0x8000);
+	bool right = focused && (GetAsyncKeyState(g_config.keyRight) & 0x8000);
+	bool zin = focused && ((GetAsyncKeyState(g_config.keyZoomIn) & 0x8000) || (GetAsyncKeyState(VK_ADD) & 0x8000));
+	bool zout = focused && ((GetAsyncKeyState(g_config.keyZoomOut) & 0x8000) || (GetAsyncKeyState(VK_SUBTRACT) & 0x8000));
+	bool map = focused && (GetAsyncKeyState(g_config.keyMinimap) & 0x8000);
+	if (toggle && !toggleWas) { g_wantIso = !g_wantIso; g_fpNavMode = false; }
+	if (inGame && !g_introRunning && !MenuMode() && fp && !fpWas) IsoToggleFirstPerson(false);
+	if (g_iso && !MenuMode())
+	{
+		// shortcut: the view snaps a quarter turn; ease it when the look is worked on.
+		// Left turns the view the other way round since 0.1.6: Left turning it clockwise felt backwards
+		// (CheerfulOptimist, Nexus, 2026-12-17).
+		if (left && !leftWas) g_isoYaw += 90;
+		if (right && !rightWas) g_isoYaw -= 90;
+		if (zin && !zinWas) NudgeZoom(1.0f);
+		if (zout && !zoutWas) NudgeZoom(-1.0f);
+		if (map && !mapWas) MinimapToggle();
+	}
+	toggleWas = toggle; fpWas = fp; leftWas = left; rightWas = right; zinWas = zin; zoutWas = zout; mapWas = map;
+
+	// The game's opening (birth, Baby Steps, Growing Up Fast, Future Imperfect: quests CG00 to CG03) is
+	// staged for first person; the mode waits until the last of them is over (the escape, CG04, plays
+	// isometric). Checked twice a second.
+	static DWORD introChecked = 0;
+	if (inGame && GetTickCount() - introChecked > 500)
+	{
+		introChecked = GetTickCount();
+		bool now = false;
+		for (UInt32 quest : { 0x0001F388u, 0x00014E83u, 0x00014E84u, 0x00014E85u })
+			if (TESForm* form = LookupFormByID(quest)) now = now || Condition("GetQuestRunning", player, form) != 0;
+		if (now != g_introRunning) Log("mode: the game's opening %s", now ? "is running: the mode waits" : "is over");
+		g_introRunning = now;
+	}
+	bool want = g_wantIso && !g_introRunning;
+	if (inGame && want && !g_iso) IsoOn(player);
+	if (g_iso && !want) IsoOff(player);
+	if (g_iso && inGame) SetupForCell(player);
+	ShadowFade(g_iso);
+	BoneLod(g_iso);
+}
+
+// ---- "!" debug commands in the autoexec file ---------------------------------
+static DWORD g_watchStopAt = 0;
+static DWORD g_npcLogUntil = 0;
+
+static void NpcLogTick()
+{
+	static DWORD next = 0;
+	DWORD now = GetTickCount();
+	if (!g_npcLogUntil || now < next) return;
+	next = now + 1000;
+	if (now > g_npcLogUntil) g_npcLogUntil = 0;
+	for (TESObjectREFR* a : NearbyActors())
+	{
+		float p[3] = { a->posX, a->posY, a->posZ + 60 };
+		POINT at;
+		if (WorldToScreen(p, &at)) Log("  npc '%s' at screen %ld %ld", RefName(a), at.x, at.y);
+	}
+}
+
+static void DebugCommand(const char* command)
+{
+	int seconds = 0;
+	float zoomArg = 1.0f;
+	UInt32 offset = 0, length = 0;
+	UInt8* camera = WorldCamera();
+	PlayerCharacter* player = PlayerCharacter::GetSingleton();
+	if (!strcmp(command, "renderer"))
+		InstallRendererHook(false);
+	else if (!strcmp(command, "combat off") || !strcmp(command, "combat on"))
+		g_combatEnabled = command[8] == 'n';	// probes that script the actors by hand switch the turn system off
+	else if (!strcmp(command, "look on") || !strcmp(command, "look off"))
+		ApplyLook(command[5] == 'o' && command[6] == 'n');
+	else if (sscanf(command, "iso %f %f %f %f %f", &g_isoYaw, &g_isoPitch, &g_isoDistance, &g_isoOrthoWidth, &g_isoCutHeight) >= 3)
+	{
+		// Test override of the ini's numbers; they hold until the player changes cell.
+		g_wantIso = true;
+		g_fpNavMode = false;
+		if (player && !g_iso) IsoOn(player);
+		sscanf(command, "iso %f %f %f %f %f", &g_isoYaw, &g_isoPitch, &g_isoDistance, &g_isoOrthoWidth, &g_isoCutHeight);
+		if (g_isoOrthoWidth > 0) { g_isoBaseWidth = g_isoOrthoWidth; g_zoomFactor = g_zoomTarget = 1.0f; }
+		if (player) g_setupCell = player->parentCell;
+		if (player)
+			Log("  iso on: yaw %.0f pitch %.0f distance %.0f; player at (%.0f %.0f %.0f) third person %d",
+				g_isoYaw, g_isoPitch, g_isoDistance, player->posX, player->posY, player->posZ, player->bThirdPerson);
+	}
+	else if (!strcmp(command, "iso off"))
+	{
+		g_wantIso = false;
+		g_fpNavMode = false;
+	}
+	else if (sscanf(command, "zoom %f", &zoomArg) == 1)
+	{
+		g_zoomTarget = ClampZoom(zoomArg, g_config.zoomMin, g_config.zoomMax);
+		Log("camera: !zoom %.2fx (target width %.0f)", g_zoomTarget, g_isoBaseWidth * g_zoomTarget);
+	}
+	else if (!strcmp(command, "fp"))
+		IsoToggleFirstPerson(true);
+	else if (sscanf(command, "where %lx", &offset) == 1)
+	{
+		// Where any reference is, by id (for tests that check whether something was moved).
+		TESObjectREFR* ref = (TESObjectREFR*)LookupFormByID(offset);
+		POINT at = { -1, -1 };
+		float p[3] = { ref ? ref->posX : 0, ref ? ref->posY : 0, ref ? ref->posZ + 20 : 0 };
+		if (ref) WorldToScreen(p, &at);
+		if (ref) Log("  where %08lX '%s': (%.1f %.1f %.1f) at screen %ld %ld, flags %08lX", offset, RefName(ref), ref->posX, ref->posY, ref->posZ, at.x, at.y, ref->flags);
+		else Log("  where %08lX: no such reference", offset);
+	}
+	else if (sscanf(command, "use %lx", &offset) == 1)
+	{
+		// Use a thing by id, as a click on it would. (The console's "prid" then "activate player" pair is
+		// not reliable in scripts: other console lines run between the two and the selection can change.)
+		if (TESObjectREFR* ref = (TESObjectREFR*)LookupFormByID(offset)) ExploreUse(ref);
+	}
+	else if (!strcmp(command, "census") && player && player->parentCell)
+	{
+		// How much the mode can see around the player: usable things (all cells looked in) and actors.
+		int here = 0, elsewhere = 0, actorsHere = 0, actorsElsewhere = 0;
+		for (TESObjectREFR* thing : ExploreUsable()) (thing->parentCell == player->parentCell ? here : elsewhere)++;
+		for (TESObjectREFR* a : NearbyActors()) (a->parentCell == player->parentCell ? actorsHere : actorsElsewhere)++;
+		Log("  census: usable things %d in the player's cell, %d in the cells around; actors %d and %d", here, elsewhere, actorsHere, actorsElsewhere);
+	}
+	else if (!strcmp(command, "things") && player)
+	{
+		// Debug: every usable thing the mode sees, with its kind and place (doors and terminals to steer a test by).
+		for (TESObjectREFR* thing : ExploreUsable())
+			Log("  thing %08lX %s type %02X at (%.0f %.0f %.0f)%s", thing->refID, ExploreLabel(thing).c_str(), thing->baseForm->typeID, thing->posX, thing->posY, thing->posZ,
+				thing->extraDataList.GetByType(kExtraData_Teleport) ? " (leads elsewhere)" : "");
+	}
+	else if (!strcmp(command, "hudtree"))
+		HudDumpTree();
+	else if (!strcmp(command, "cursor"))	// where the game holds its own pointer: the drawn node (menu units from the middle) and the tested point (pixels)
+	{
+		UInt8* manager = *(UInt8**)0x01075B24;
+		UInt8* tile = manager ? *(UInt8**)(manager + 0x28) : nullptr;
+		UInt8* node = tile ? *(UInt8**)(tile + 0x2C) : nullptr;
+		if (node) Log("  cursor: node (%.1f %.1f %.1f), manager units (%.1f %.1f), tested pixel (%.1f %.1f) of %d x %d", *(float*)(node + 0x58), *(float*)(node + 0x5C), *(float*)(node + 0x60),
+			*(float*)(manager + 0x2C), *(float*)(manager + 0x34), *(float*)(manager + 0x38), *(float*)(manager + 0x40), *(int*)0x00F4CC4C, *(int*)0x00F4CC50);
+	}
+	else if (!strcmp(command, "keepactive"))
+	{
+		// Tests only: other windows taking the foreground (other programs being tested on the same PC)
+		// paused the game mid-test. From now on the game is not told that it lost the focus.
+		g_keepActive = true;
+		Log("  keepactive: focus-loss messages are no longer passed to the game");
+	}
+	else if (sscanf(command, "npcs %d", &seconds) == 1)
+		g_npcLogUntil = GetTickCount() + seconds * 1000;	// log where each actor is on screen, once a second
+	else if (sscanf(command, "walkto %f %f %f", &g_goal.x, &g_goal.y, &g_goal.z) == 3 && player)
+		SetGoal(player, g_goal.x, g_goal.y, g_goal.z, nullptr);	// test: walk to a world position
+	else if (!strcmp(command, "unlockdoors") && player && player->parentCell)
+	{
+		// Test helper: unlock every door in the cell.
+		for (auto it = player->parentCell->objectList.Begin(); !it.End(); ++it)
+			if (it.Get() && it.Get()->baseForm && it.Get()->baseForm->typeID == kFormType_Door)
+				RunConsoleLine("Unlock", it.Get());
+	}
+	else if (!strcmp(command, "navsave") && player)
+	{
+		// Debug: the walk map around the player (all meshes joined, as the planner sees it) to <game>\isometric_nav.bin:
+		// vertex count, triangle count, vertices (3 floats each), triangles (16 bytes each, nav.h).
+		NavMeshView mesh;
+		FILE* f = PlayerNavMesh(player, &mesh) ? fopen((g_gameDir + "isometric_nav.bin").c_str(), "wb") : nullptr;
+		if (f) { fwrite(&mesh.numVerts, 4, 1, f); fwrite(&mesh.numTris, 4, 1, f); fwrite(mesh.verts, 12, mesh.numVerts, f); fwrite(mesh.tris, 16, mesh.numTris, f); fclose(f); }
+		Log("  navsave: %s, %u vertices, %u triangles", f ? "written" : "no map", mesh.numVerts, mesh.numTris);
+	}
+	else if (!strcmp(command, "navdump") && player && player->parentCell)
+	{
+		// Raw look at the cell's navmesh objects, to work out where things are kept.
+		UInt32* holder = *(UInt32**)((UInt8*)player->parentCell + 0x60);
+		if (holder && !IsBadReadPtr(holder, 12) && holder[1] && !IsBadReadPtr((void*)holder[1], holder[2] * 4))
+			for (UInt32 m = 0; m < holder[2] && m < 12; ++m)
+			{
+				UInt32* mesh = ((UInt32**)holder[1])[m];
+				if (!mesh || IsBadReadPtr(mesh, 0x108)) continue;
+				Log("  mesh %d at %p, form %08lX: %lu vertices, %lu triangles", (int)m, mesh, mesh[3], mesh[0x30 / 4], mesh[0x40 / 4]);
+				NavMeshView v;
+				if (ReadMesh((UInt8*)mesh, &v) && v.numVerts)
+				{
+					float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+					for (unsigned i = 0; i < v.numVerts; ++i)
+						for (int d = 0; d < 3; ++d) { lo[d] = (std::min)(lo[d], v.verts[i * 3 + d]); hi[d] = (std::max)(hi[d], v.verts[i * 3 + d]); }
+					Log("    spans (%.0f %.0f %.0f) to (%.0f %.0f %.0f)", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+				}
+				for (int row = 0; row < 0x108 / 4; row += 8)
+					Log("    +%03X: %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX", row * 4, mesh[row], mesh[row + 1],
+						mesh[row + 2], mesh[row + 3], mesh[row + 4], mesh[row + 5], mesh[row + 6], mesh[row + 7]);
+				// Triangles whose flags say an edge leads out of the mesh.
+				const NavTri* tris = (const NavTri*)mesh[0x3C / 4];
+				int shown = 0;
+				for (UInt32 t = 0; tris && !IsBadReadPtr(tris, mesh[0x40 / 4] * 16) && t < mesh[0x40 / 4]; ++t)
+					if ((tris[t].flags & 7) && shown++ < 6)
+						Log("    triangle %lu: edges %d %d %d flags %08X", t, tris[t].edge[0], tris[t].edge[1], tris[t].edge[2], tris[t].flags);
+				Log("    %d triangle(s) with an outside edge", shown);
+				// What a link to a neighbouring mesh points at.
+				UInt32* linkData = (UInt32*)mesh[0x4C / 4];
+				for (UInt32 k = 0; linkData && k < mesh[0x50 / 4] && k < 23; k += 11)
+				{
+					UInt32* target = (UInt32*)linkData[k * 3 + 1];
+					if (!target || IsBadReadPtr(target, 0x60)) continue;
+					for (int row = 0; row < 0x60 / 4; row += 8)
+						Log("    link %lu target %p +%02X: %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX", k, target, row * 4, target[row],
+							target[row + 1], target[row + 2], target[row + 3], target[row + 4], target[row + 5], target[row + 6], target[row + 7]);
+				}
+				// What the arrays after the triangles hold.
+				for (int at = 0x48; at <= 0x98; at += 0x10)
+				{
+					UInt32* data = (UInt32*)mesh[(at + 4) / 4];
+					UInt32 count = mesh[(at + 8) / 4];
+					if (!data || !count || count > 100000 || IsBadReadPtr(data, 48)) continue;
+					Log("    array +%02X (%lu): %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX", at, count,
+						data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11]);
+				}
+			}
+	}
+	else if (!strcmp(command, "inway") && player)
+	{
+		// Debug: everything whose bounding sphere the line from the player's chest to the camera crosses,
+		// with how far along the line its centre is: what stands between the camera and the player.
+		const float deg = 3.14159265f / 180;
+		float back[3] = { -sinf(g_isoYaw * deg) * cosf(g_isoPitch * deg), -cosf(g_isoYaw * deg) * cosf(g_isoPitch * deg), sinf(g_isoPitch * deg) };
+		for (TESObjectCELL* cell : ExploreCells())
+			for (auto it = cell->objectList.Begin(); !it.End(); ++it)
+			{
+				TESObjectREFR* ref = it.Get();
+				UInt8* node = ref && ref->baseForm && ref != player ? SceneNode(ref) : nullptr;
+				float* bound = node ? *(float**)(node + 0x20) : nullptr;
+				if (!bound) continue;
+				float d[3] = { bound[0] - player->posX, bound[1] - player->posY, bound[2] - player->posZ - 60 };
+				float along = d[0] * back[0] + d[1] * back[1] + d[2] * back[2];
+				float across = sqrtf((std::max)(0.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - along * along));
+				if (along < -bound[3] || along > g_isoDistance + bound[3] || across > bound[3]) continue;
+				Log("  inway %08lX base %08lX type %02X along %.0f across %.0f radius %.0f collision %d flags %lX fade %.2f", ref->refID,
+					ref->baseForm->refID, ref->baseForm->typeID, along, across, bound[3], *(void**)(node + 0x1C) != nullptr,
+					*(UInt32*)(node + 0x30), *(float*)(node + 0xB4));
+			}
+	}
+	else if (!strcmp(command, "rooms") && player)
+	{
+		// Debug: the scene's rooms (ShadowSceneNode 0x0116EFB8 +0x1E0 = portal graph; its room list at +0x20,
+		// nodes { next, ?, room }; room +0xAC = multibound, its +0x0C = shape: cull result +0x08, then for a
+		// box the centre and half extents; layouts from f3_decomp and the reset function 0x00436B40), and
+		// whether the player and the camera are inside each.
+		UInt8* scene = *(UInt8**)0x0116EFB8;
+		UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
+		Log("  rooms: graph %p, %lu room(s); camera (%.0f %.0f %.0f), player (%.0f %.0f %.0f)", graph, graph ? *(UInt32*)(graph + 0x28) : 0, g_isoCamPos[0], g_isoCamPos[1], g_isoCamPos[2], player->posX, player->posY, player->posZ);
+		int shown = 0;
+		for (UInt8** node = graph ? *(UInt8***)(graph + 0x20) : nullptr; node && shown < 60 && !IsBadReadPtr(node, 12); node = (UInt8**)node[0], ++shown)
+		{
+			UInt8* room = node[2];
+			UInt8* bound = room && !IsBadReadPtr(room, 0xD4) ? *(UInt8**)(room + 0xAC) : nullptr;
+			UInt8* shape = bound && !IsBadReadPtr(bound, 0x10) ? *(UInt8**)(bound + 0x0C) : nullptr;
+			if (!shape || IsBadReadPtr(shape, 0x24)) { Log("  room %p: no shape", room); continue; }
+			float* c = (float*)(shape + 0x0C);
+			auto inside = [c](float x, float y, float z) { return fabsf(x - c[0]) <= c[3] && fabsf(y - c[1]) <= c[4] && fabsf(z - c[2]) <= c[5]; };
+			Log("  room %p shape vtable %08lX cull %lu frustum %p centre (%.0f %.0f %.0f) half (%.0f %.0f %.0f)%s%s", room, *(UInt32*)shape, *(UInt32*)(shape + 8),
+				*(void**)(room + 0xCC), c[0], c[1], c[2], c[3], c[4], c[5], inside(player->posX, player->posY, player->posZ + 60) ? " PLAYER" : "",
+				inside(g_isoCamPos[0], g_isoCamPos[1], g_isoCamPos[2]) ? " CAMERA" : "");
+		}
+	}
+	else if (!strncmp(command, "portals", 7) && player)
+	{
+		// Debug: each room's portals (room +0xB4) as the last frame left them: the portal's state (+0x40), its
+		// bound's cull result (+0xAC multibound, +0x0C shape, +0x08), its shared node (+0x104) with its flags and
+		// its frustum (+0xAC: ready +0x00, count +0x28, skip-root +0xA0).
+		// With each portal's test against the whole view (0x00AA7E80 on a frustum made from the world camera),
+		// and the portal's quad as the test reads it (0x00A9DE50: 12 floats).
+		UInt8* whole = (UInt8*)((void* (__thiscall*)(void*, UInt32))0x0086B930)((void*)0x01090A78, 0xA4);
+		if (whole)
+		{
+			((void* (__thiscall*)(void*))0x00AA8410)(whole);
+			((void (__thiscall*)(void*, void*))0x00AA7C50)(whole, WorldCamera());
+			const float* pl = (const float*)(whole + 0x30);
+			Log("  portals: whole view eye (%.0f %.0f %.0f), plane mask %lX", *(float*)(whole + 0x94), *(float*)(whole + 0x98), *(float*)(whole + 0x9C), *(UInt32*)(whole + 0x90));
+			for (int i = 0; i < 6; ++i) Log("  portals: plane %d (%.3f %.3f %.3f) %.0f", i, pl[i * 4], pl[i * 4 + 1], pl[i * 4 + 2], pl[i * 4 + 3]);
+		}
+		int shown = 0;
+		EachRoom([&](UInt8* room, UInt8* shape)
+		{
+			int n = 0;
+			for (UInt8** item = *(UInt8***)(room + 0xB4); item && n < 20 && shown < 80 && !IsBadReadPtr(item, 12); item = (UInt8**)item[0], ++n, ++shown)
+			{
+				UInt8* p = item[2];
+				if (!p || IsBadReadPtr(p, 0x108)) continue;
+				if (whole)
+				{
+					float q[12];
+					((void (__thiscall*)(void*, float*))0x00A9DE50)(p, q);
+					bool in = ((bool (__thiscall*)(void*, void*))0x00AA7E80)(whole, p);
+					Log("  portal %p: whole-view test %d; quad %.0f %.0f %.0f | %.0f %.0f %.0f | %.0f %.0f %.0f | %.0f %.0f %.0f", p, in,
+						q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]);
+				}
+				UInt8* mb = *(UInt8**)(p + 0xAC);
+				UInt8* ps = mb && !IsBadReadPtr(mb, 0x10) ? *(UInt8**)(mb + 0x0C) : nullptr;
+				UInt8* sh = *(UInt8**)(p + 0x104);
+				UInt8* f = sh && !IsBadReadPtr(sh, 0xC4) ? *(UInt8**)(sh + 0xAC) : nullptr;
+				bool fok = f && !IsBadReadPtr(f, 0xA4);
+				Log("  portal %p of room %p (cull %lu): state %lu, bound cull %ld; shared %p flags %lX children %u; frustum %p ready %u count %ld skip %u",
+					p, room, *(UInt32*)(shape + 8), *(UInt32*)(p + 0x40), ps && !IsBadReadPtr(ps, 12) ? *(SInt32*)(ps + 8) : -1,
+					sh, sh ? *(UInt32*)(sh + 0x30) : 0, sh ? *(UInt16*)(sh + 0xA8) : 0, f, fok ? *f : 0, fok ? *(SInt32*)(f + 0x28) : -1, fok ? f[0xA0] : 0);
+			}
+			return true;
+		});
+		if (whole)
+		{
+			((void (__thiscall*)(void*))0x00AA8280)(whole);
+			((void (__thiscall*)(void*, void*))0x0086BA60)((void*)0x01090A78, whole);
+		}
+	}
+	else if (!strcmp(command, "pick") && player)
+	{
+		// Debug: what is drawn between the player's chest and the camera (PickDrawn in ray.cpp).
+		const float deg = 3.14159265f / 180;
+		float back[3] = { -sinf(g_isoYaw * deg) * cosf(g_isoPitch * deg), -cosf(g_isoYaw * deg) * cosf(g_isoPitch * deg), sinf(g_isoPitch * deg) };
+		float chest[3] = { player->posX, player->posY, player->posZ + 90 };
+		LARGE_INTEGER t0, t1, freq;
+		QueryPerformanceFrequency(&freq);
+		QueryPerformanceCounter(&t0);
+		// From the camera to the player: the picker leaves out faces seen from behind, and what hides the
+		// player is what faces the camera. (Outward from the player a roof overhead was not met.)
+		float eye[3], toPlayer[3];
+		for (int i = 0; i < 3; ++i) { eye[i] = chest[i] + back[i] * g_isoDistance; toPlayer[i] = -back[i]; }
+		std::vector<PickHit> hits = PickDrawn(eye, toPlayer, g_isoDistance - 40, true);
+		QueryPerformanceCounter(&t1);
+		Log("  pick: %d hit(s) within %.0f, %.2f ms", (int)hits.size(), g_isoDistance, (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart);
+		for (const PickHit& h : hits)
+		{
+			const char* name = h.object && !IsBadReadPtr(h.object, 12) ? *(const char**)(h.object + 8) : nullptr;
+			Log("  pick: %.0f away, object %p '%s', ref %08lX type %02X%s", h.distance, h.object, name && !IsBadStringPtrA(name, 64) ? name : "",
+				h.ref ? h.ref->refID : 0, h.ref && h.ref->baseForm ? h.ref->baseForm->typeID : 0, h.ref == player ? " (the player)" : "");
+			// Its shader property (shape +0xA8): kind (+0x1C), the two flag words (+0x20), alpha and fade alpha (+0x28, +0x2C).
+			UInt8* property = h.object && !IsBadReadPtr(h.object, 0xAC) ? *(UInt8**)(h.object + 0xA8) : nullptr;
+			UInt8* alpha = h.object && !IsBadReadPtr(h.object, 0xAC) ? *(UInt8**)(h.object + 0x9C) : nullptr;
+			if (property && !IsBadReadPtr(property, 0x30))
+				Log("  pick:   shader vtable %08lX kind %ld flags %08lX %08lX alpha %.2f fade %.2f; alpha property %p flags %04X; shape flags %08lX", *(UInt32*)property, *(SInt32*)(property + 0x1C),
+					*(UInt32*)(property + 0x20), *(UInt32*)(property + 0x24), *(float*)(property + 0x28), *(float*)(property + 0x2C), alpha, alpha && !IsBadReadPtr(alpha, 0x1C) ? *(UInt16*)(alpha + 0x18) : 0, *(UInt32*)(h.object + 0x30));
+			else Log("  pick:   no shader property");
+		}
+	}
+	else if (!strcmp(command, "rays") && player && player->parentCell)
+	{
+		// Debug: what the fade's two rays meet on the way from the player to the camera, hit by hit.
+		const float deg = 3.14159265f / 180;
+		float back[3] = { -sinf(g_isoYaw * deg) * cosf(g_isoPitch * deg), -cosf(g_isoYaw * deg) * cosf(g_isoPitch * deg), sinf(g_isoPitch * deg) };
+		for (int ray = 0; ray < 2; ++ray)
+		{
+			float from[3] = { player->posX, player->posY, player->posZ + (ray ? 110.0f : 40.0f) }, end[3];
+			for (int i = 0; i < 3; ++i) end[i] = from[i] + back[i] * 3000;
+			for (int step = 0; step < 12; ++step)
+			{
+				RayHit hit;
+				if (!RayCast(player->parentCell, from, end, &hit)) { Log("  ray %s: clear after %d hit(s)", ray ? "head" : "knee", step); break; }
+				Log("  ray %s hit %d: layer %lu ref %08lX type %02X at (%.0f %.0f %.0f)", ray ? "head" : "knee", step, hit.layer,
+					hit.ref ? hit.ref->refID : 0, hit.ref && hit.ref->baseForm ? hit.ref->baseForm->typeID : 0, hit.pos[0], hit.pos[1], hit.pos[2]);
+				for (int i = 0; i < 3; ++i) from[i] = hit.pos[i] + back[i] * 8;
+			}
+		}
+	}
+	else if (!strcmp(command, "ringdbg"))
+		g_ringDebug = 3;	// trace the next three frames: camera set-ups, target moves, copies, the ring's moment
+	else if (!strcmp(command, "camdbg") && player)
+	{
+		// Debug: the player's draw state and the cell's light as the mode left it, then the next 16 camera set-ups.
+		UInt8* node = SceneNode(player);
+		UInt8* cell = (UInt8*)player->parentCell;
+		UInt8* light = cell ? *(UInt8**)(cell + 0x44) : nullptr;
+		Log("  camdbg: third person %d, player node %p flags %lX fade %.2f, cell %08lX flags %lX", player->bThirdPerson, node,
+			node ? *(UInt32*)(node + 0x30) : 0, node ? *(float*)(node + 0xB4) : -1, cell ? ((TESForm*)cell)->refID : 0, cell ? *(UInt32*)(cell + 0x24) : 0);
+		Log("  camdbg: %d blended draw(s) kept from writing depth since the last look", g_ghostDraws);
+		// The sky (Sky* at 0x0107A0E8; ButcherPeteFOSE's layout): its mode at +0xF8 (1 interior, 3 full), flags +0x118, colours +0x3C.
+		if (UInt8* sky = *(UInt8**)0x0107A0E8)
+		{
+			float* c = (float*)(sky + 0x3C);
+			Log("  camdbg: sky fog %.0f to %.0f, height %.0f, power %.2f; fog colour %.2f %.2f %.2f", *(float*)(sky + 0xD4), *(float*)(sky + 0xD8), *(float*)(sky + 0xE4), *(float*)(sky + 0xE8), c[3], c[4], c[5]);
+			Log("  camdbg: sky mode %lu flags %lX sun %p; colours %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f", *(UInt32*)(sky + 0xF8),
+				*(UInt32*)(sky + 0x118), *(void**)(sky + 0x28), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14]);
+		}
+		g_ghostDraws = 0;
+		// The engine's distance fade: the node's near and far distances squared, its kind (+0xC4), and the table of multipliers by kind (0x01067AF4).
+		if (node) Log("  camdbg: player fade node near2 %.0f far2 %.0f last %.2f current %.2f kind %ld; multipliers %.1f %.1f %.1f %.1f %.1f %.1f %.1f", *(float*)(node + 0xAC), *(float*)(node + 0xB0),
+			*(float*)(node + 0xB4), *(float*)(node + 0xB8), *(SInt32*)(node + 0xC4), ((float*)0x01067AF4)[0], ((float*)0x01067AF4)[1], ((float*)0x01067AF4)[2], ((float*)0x01067AF4)[3],
+			((float*)0x01067AF4)[4], ((float*)0x01067AF4)[5], ((float*)0x01067AF4)[6]);
+		if (light) Log("  camdbg: cell light ambient %d %d %d, fog colour %d %d %d, fog %.0f to %.0f", light[0], light[1], light[2],
+			light[8], light[9], light[10], *(float*)(light + 12), *(float*)(light + 16));
+		// The fog the shaders use: the engine's fog property (0x00ADB920 returns it for the index in the byte
+		// at 0x0116EFB4; start and end at +0x2C and +0x30: BSFogProperty in f3_decomp).
+		UInt8* fog = (UInt8*)((void* (__cdecl*)(int))0x00ADB920)(*(UInt8*)0x0116EFB4);
+		if (fog && !IsBadReadPtr(fog, 0x60)) Log("  camdbg: fog property %p index %d: start %.0f end %.0f, +34 %.0f +38 %.0f", fog, *(UInt8*)0x0116EFB4,
+			*(float*)(fog + 0x2C), *(float*)(fog + 0x30), *(float*)(fog + 0x34), *(float*)(fog + 0x38));
+		g_camDebug = 16;
+	}
+	else if (!strcmp(command, "above") && player)
+	{
+		// Debug: what stands above the ceiling cut in the player's cell, and every big thing (bounding
+		// sphere of 150 or more, scene node +0x20) that holds the player. Heights from the player's feet.
+		for (TESObjectCELL* cell : ExploreCells())
+			for (auto it = cell->objectList.Begin(); !it.End(); ++it)
+			{
+				TESObjectREFR* ref = it.Get();
+				UInt8* node = ref && ref->baseForm ? SceneNode(ref) : nullptr;
+				float* bound = node ? *(float**)(node + 0x20) : nullptr;
+				if (!bound) continue;
+				float dx = bound[0] - player->posX, dy = bound[1] - player->posY, dz = bound[2] - player->posZ;
+				bool around = bound[3] >= 150 && dx * dx + dy * dy + dz * dz <= bound[3] * bound[3];
+				if (!around && ref->posZ <= g_isoCutZ) continue;
+				Log("  %s %08lX base %08lX type %02X '%s' origin +%.0f, bound centre +%.0f radius %.0f, collision %p", around ? "around" : "above",
+					ref->refID, ref->baseForm->refID, ref->baseForm->typeID, RefName(ref), ref->posZ - player->posZ,
+					bound[2] - player->posZ, bound[3], *(void**)(node + 0x1C));
+			}
+	}
+	else if (!strcmp(command, "actors"))
+	{
+		for (TESObjectREFR* a : NearbyActors())
+		{
+			Log("  actor %08lX %s%s%s%s hp %.0f base %08lX type %02X at (%.0f %.0f %.0f), %.0f from player", a->refID, RefName(a),
+				Hostile(a, player) ? " (hostile)" : "", Condition("IsInCombat", a) != 0 ? (ActorValue(a, 0) <= 0 && ActorValue(a, 1) <= 0 ? " (in combat, meek)" : " (in combat)") : "",
+				Condition("GetDead", a) != 0 ? " (dead)" : "", ActorValue(a, 16), a->baseForm->refID, a->baseForm->typeID, a->posX, a->posY, a->posZ,
+				sqrtf((a->posX - player->posX) * (a->posX - player->posX) + (a->posY - player->posY) * (a->posY - player->posY)));
+			UInt8* node = SceneNode(a);
+			if (float* b = node ? *(float**)(node + 0x20) : nullptr) Log("    drawn bound: centre (%.0f %.0f %.0f) radius %.0f", b[0], b[1], b[2], b[3]);
+			// Whom it is fighting, where: an enemy too far off to be in the list above shows up here.
+			TESObjectREFR* target = CombatTargetOf(a);
+			if (target && !IsBadReadPtr(target, 0x60))
+				Log("    its target: %08lX %s%s hp %.0f at (%.0f %.0f %.0f)", target->refID, RefName(target), Condition("GetDead", target) != 0 ? " (dead)" : "", ActorValue(target, 16), target->posX, target->posY, target->posZ);
+		}
+	}
+	else if (!strncmp(command, "float ", 6))	// "!float <ref id> <words>": words over that one's head (the look, without waiting for speech)
+	{
+		char* words = nullptr;
+		UInt32 id = strtoul(command + 6, &words, 16);
+		while (words && *words == ' ') ++words;
+		HudFloat(id, words ? words : "");
+	}
+	else if (!strncmp(command, "cond ", 5))
+	{
+		// Debug: a condition function's answer: "!cond GetStage 0 14E87" (name, reference id or 0, argument form id or 0).
+		char name[64] = "";
+		unsigned long refId = 0, argId = 0;
+		if (sscanf(command + 5, "%63s %lx %lx", name, &refId, &argId) >= 1)
+			Log("  cond %s %08lX %08lX = %g", name, refId, argId, Condition(name, refId ? (TESObjectREFR*)LookupFormByID(refId) : nullptr, argId ? LookupFormByID(argId) : nullptr));
+	}
+	else if (sscanf(command, "shapes %lx", &offset) == 1)
+	{
+		// Debug: where each drawn shape of a thing is on the screen (its bound's centre): keys of a keypad that share one position.
+		TESForm* form = LookupFormByID(offset);
+		UInt8* node = form ? SceneNode((TESObjectREFR*)form) : nullptr;
+		float* bound = node ? *(float**)(node + 0x20) : nullptr;
+		POINT at;
+		if (bound && WorldToScreen(bound, &at)) Log("  shapes %08lX %s: bound (%.0f %.0f %.0f) r %.0f at screen %ld %ld", offset, RefName((TESObjectREFR*)form), bound[0], bound[1], bound[2], bound[3], at.x, at.y);
+		else Log("  shapes %08lX: no node or bound", offset);
+	}
+	else if (sscanf(command, "hide %lx", &offset) == 1)
+	{
+		// Debug: leave a thing out of the drawing, or put it back (its root node's flag bit 0): is it what covers something?
+		TESForm* form = LookupFormByID(offset);
+		UInt8* node = form ? SceneNode((TESObjectREFR*)form) : nullptr;
+		if (node) { *(UInt32*)(node + 0x30) ^= 1; Log("  hide %08lX: now %s", offset, *(UInt32*)(node + 0x30) & 1 ? "left out" : "drawn"); }
+	}
+	else if (!strcmp(command, "fadedbg")) g_occludersDebug = true;
+	else if (!strcmp(command, "questdbg")) MinimapDebugQuest();
+	else if (!strcmp(command, "minimap")) MinimapToggle();
+	else if (!strcmp(command, "fps"))
+	{
+		// The rate since the last "!fps", e.g. with the minimap on and then off at one spot.
+		static UInt32 frames = 0;
+		static DWORD since = 0;
+		DWORD now = GetTickCount();
+		if (since) Log("fps: %.1f a second over %.1f s", (g_framesShown - frames) * 1000.0 / (now - since), (now - since) / 1000.0);
+		frames = g_framesShown;
+		since = now;
+	}
+	else if (!strcmp(command, "scenedump"))	// debug: the scene root's children and theirs: name, flags (+0x30, bit 1 = left out), child count
+	{
+		std::function<void(UInt8*, int)> dump = [&](UInt8* node, int depth)
+		{
+			if (!node || IsBadReadPtr(node, 0xA8) || depth > 2) return;
+			const char* name = *(const char**)(node + 8);
+			UInt16 n = *(UInt16*)(node + 0xA6);
+			Log("  scene: %*s%s flags %lX children %u", depth * 2, "", name && !IsBadStringPtrA(name, 64) ? name : "?", *(UInt32*)(node + 0x30), n);
+			UInt8** children = *(UInt8***)(node + 0xA0);
+			for (UInt16 i = 0; children && i < n && i < 40 && depth < 2; ++i) dump(children[i], depth + 1);
+		};
+		dump(*(UInt8**)0x0116EFB8, 0);
+	}
+	else if (!strncmp(command, "cull ", 5))	// debug: "cull <name>" toggles "left out" on a node of that name two levels under the scene root
+	{
+		UInt8* root = *(UInt8**)0x0116EFB8;
+		UInt8* node = ChildNamed(root, command + 5);
+		for (UInt16 i = 0, n = root ? *(UInt16*)(root + 0xA6) : 0; !node && i < n; ++i) node = ChildNamed((*(UInt8***)(root + 0xA0))[i], command + 5);
+		if (node) { *(UInt32*)(node + 0x30) ^= 1; Log("  cull: %s now %s", command + 5, *(UInt32*)(node + 0x30) & 1 ? "left out" : "drawn"); }
+		else Log("  cull: no node %s", command + 5);
+	}
+	else if (!strncmp(command, "cullidx ", 8))	// debug: "cullidx <n>" toggles "left out" on ObjectLODRoot's child n
+	{
+		UInt8* lod = ChildNamed(*(UInt8**)0x0116EFB8, "ObjectLODRoot");
+		int i = atoi(command + 8);
+		UInt8* node = lod && i >= 0 && i < *(UInt16*)(lod + 0xA6) ? (*(UInt8***)(lod + 0xA0))[i] : nullptr;
+		if (node && !IsBadReadPtr(node, 0x34)) { *(UInt32*)(node + 0x30) ^= 1; Log("  cullidx: %d (%p) now %s", i, node, *(UInt32*)(node + 0x30) & 1 ? "left out" : "drawn"); }
+	}
+	else if (!strncmp(command, "cut ", 4)) { g_isoCutHeight = (float)atof(command + 4); Log("  cut: %.0f above the feet", g_isoCutHeight); }	// debug: the ceiling cut's height, 0 = none
+	else if (!strncmp(command, "pick ", 5) && player)
+	{
+		// Debug: why the pointer does or does not pick this reference (ExploreHover's last rule, explore.cpp).
+		TESObjectREFR* ref = (TESObjectREFR*)LookupFormByID(strtoul(command + 5, nullptr, 16));
+		bool listed = false;
+		for (TESObjectCELL* cell : ExploreCells())
+			for (auto it = cell->objectList.Begin(); !it.End(); ++it) listed = listed || it.Get() == ref;
+		UInt8* node = ref ? SceneNode(ref) : nullptr;
+		float* b = node ? *(float**)(node + 0x20) : nullptr;
+		if (!ref || !ref->baseForm || !b) Log("  pick: no such reference, or nothing drawn");
+		else
+		{
+			float p[3] = { b[0] - g_cursorRay[0], b[1] - g_cursorRay[1], b[2] - g_cursorRay[2] };
+			float along = p[0] * g_cursorRay[3] + p[1] * g_cursorRay[4] + p[2] * g_cursorRay[5];
+			float off[3] = { p[0] - g_cursorRay[3] * along, p[1] - g_cursorRay[4] * along, p[2] - g_cursorRay[5] * along };
+			Log("  pick %08lX '%s': flags %08lX, listed in the cells %d, pick radius %.0f, z %.0f (cut at %.0f), off the pointer's ray %.0f",
+				ref->refID, RefName(ref), ref->flags, listed, PickRadius(ref->baseForm->typeID), ref->posZ,
+				g_isoCutHeight > 0 ? player->posZ + g_isoCutHeight : 1e9f, sqrtf(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]));
+			POINT cursor = {}, screen = {}, drawn = {};
+			RECT client = {};
+			GetCursorPos(&screen); cursor = screen; ScreenToClient(g_hwnd, &cursor); GetClientRect(g_hwnd, &client);
+			WorldToScreen(b, &drawn);
+			Log("  pick: cursor screen (%ld %ld) client (%ld %ld), client size %ld x %ld, foreground %d; its shape drawn at (%ld %ld)",
+				screen.x, screen.y, cursor.x, cursor.y, client.right, client.bottom, GetForegroundWindow() == g_hwnd, drawn.x, drawn.y);
+		}
+	}
+	else if (!strncmp(command, "drawn", 5) && player)
+	{
+		// Debug: what is drawn on the line from the camera to the player's chest ("!drawn"), or under the
+		// pointer ("!drawn here"), nearest first.
+		const float deg = 3.14159265f / 180;
+		float toCamera[3] = { -sinf(g_isoYaw * deg) * cosf(g_isoPitch * deg), -cosf(g_isoYaw * deg) * cosf(g_isoPitch * deg), sinf(g_isoPitch * deg) };
+		float eye[3] = { player->posX + toCamera[0] * g_isoDistance, player->posY + toCamera[1] * g_isoDistance, player->posZ + 90 + toCamera[2] * g_isoDistance };
+		float toPlayer[3] = { -toCamera[0], -toCamera[1], -toCamera[2] };
+		if (strstr(command, "here")) { memcpy(eye, g_cursorRay, sizeof eye); memcpy(toPlayer, g_cursorRay + 3, sizeof toPlayer); }
+		// "!drawn down X Y Z": straight down from that point of the world.
+		float down[3];
+		if (sscanf(command, "drawn down %f %f %f", down, down + 1, down + 2) == 3) { memcpy(eye, down, sizeof eye); toPlayer[0] = toPlayer[1] = 0; toPlayer[2] = -1; }
+		// "!drawn at X Y": down the view from that point of the window (client pixels), as WorldToScreen maps.
+		long px = 0, py = 0;
+		RECT client;
+		float reach = g_isoDistance + 200;
+		if (sscanf(command, "drawn at %ld %ld", &px, &py) == 2 && GetClientRect(g_hwnd, &client) && client.right > 0)
+		{
+			float sy = sinf(g_isoYaw * deg), cy = cosf(g_isoYaw * deg), sp = sinf(g_isoPitch * deg), cp = cosf(g_isoPitch * deg);
+			float right[3] = { cy, -sy, 0 }, up[3] = { sy * sp, cy * sp, cp };
+			float halfWidth = g_isoOrthoWidth / 2, halfHeight = halfWidth * client.bottom / client.right;
+			float x = 2.0f * px / client.right - 1, y = 1 - 2.0f * py / client.bottom;
+			for (int i = 0; i < 3; ++i) eye[i] = g_isoCamPos[i] + right[i] * x * halfWidth + up[i] * y * halfHeight;
+			reach = g_isoDistance * 3;
+			Log("  drawn at (%ld %ld): from (%.0f %.0f %.0f)", px, py, eye[0], eye[1], eye[2]);
+		}
+		for (const PickHit& h : PickDrawn(eye, toPlayer, reach, true))
+		{
+			UInt8* node = h.ref ? SceneNode(h.ref) : nullptr;
+			float* b = node ? *(float**)(node + 0x20) : nullptr;
+			std::string names;	// the object's name and its parents' (NiAVObject +0x08 name, +0x18 parent)
+			for (UInt8* o = h.object; o && names.size() < 160 && !IsBadReadPtr(o, 0x1C); o = *(UInt8**)(o + 0x18))
+			{
+				const char* n = *(const char**)(o + 0x08);
+				char tag[48];	// address, vtable and flags: tells a room or multibound node from a plain one, and shows a left-out one
+				sprintf(tag, " {%p %lX %lX}", o, *(UInt32*)o, IsBadReadPtr(o, 0x34) ? 0 : *(UInt32*)(o + 0x30));
+				names += std::string(n && !IsBadStringPtrA(n, 64) ? n : "?") + tag + " < ";
+			}
+			Log("  drawn: at %.0f, object %p ref %08lX %s type %02X radius %.0f: %s", h.distance, h.object, h.ref ? h.ref->refID : 0,
+				h.ref ? RefName(h.ref) : "", h.ref && h.ref->baseForm ? h.ref->baseForm->typeID : 0, b ? b[3] : 0.0f, names.c_str());
+		}
+		Log("  drawn: from %.0f away", g_isoDistance);
+	}
+	else if (!strncmp(command, "occ", 3) && player)
+	{
+		// Debug: the occlusion planes and multibounds among the references around the player ("!occ"), and
+		// with "!occ off" / "!occ on" their scene nodes left out of or put back into the scene (flag bit 0).
+		bool off = strstr(command, "off") != nullptr, on = strstr(command, " on") != nullptr;
+		if (strstr(command, "list"))
+		{
+			// The scene's occluders (portal graph +0x08: a list { head, tail, count } of nodes { next, ?, occluder }).
+			UInt8* scene = *(UInt8**)0x0116EFB8;
+			UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
+			if (graph && !IsBadReadPtr(graph, 0x30))
+			{
+				int n = 0;
+				for (UInt8** item = *(UInt8***)(graph + 0x08); item && n < 200 && !IsBadReadPtr(item, 12); item = (UInt8**)item[0], ++n)
+				{
+					UInt8* o = item[2];
+					const float* at = o && !IsBadReadPtr(o, 0xA0) ? (const float*)(o + 0x8C) : nullptr;
+					if (n < 30 && at) Log("  occ: occluder %p vtable %08lX at (%.0f %.0f %.0f) state %lu", o, *(UInt32*)o, at[0], at[1], at[2], *(UInt32*)(o + 0x40));
+				}
+				Log("  occ: %d occluder(s) in the scene's list (count field %lu)", n, *(UInt32*)(graph + 0x10));
+			}
+			return;
+		}
+		int planes = 0, bounds = 0, members = 0;
+		for (TESObjectCELL* c : ExploreCells())
+			for (auto it = c->objectList.Begin(); !it.End(); ++it)
+			{
+				TESObjectREFR* ref = it.Get();
+				if (!ref) continue;
+				bool plane = ref->extraDataList.HasType(kExtraData_OcclusionPlane) || ref->extraDataList.HasType(kExtraData_OcclusionPlaneRefData);
+				bool bound = ref->extraDataList.HasType(kExtraData_MultiBound) || ref->extraDataList.HasType(kExtraData_MultiBoundData);
+				members += ref->extraDataList.HasType(kExtraData_MultiBoundRef);
+				if (!plane && !bound) continue;
+				(plane ? planes : bounds)++;
+				UInt8* node = SceneNode(ref);
+				UInt8* mb = node && !IsBadReadPtr(node, 0xB0) ? *(UInt8**)(node + 0xAC) : nullptr;
+				UInt8* shape = mb && !IsBadReadPtr(mb, 0x10) ? *(UInt8**)(mb + 0x0C) : nullptr;
+				if (planes + bounds <= 12) Log("  occ: %08lX %s node %p (vtable %08lX) base type %02X at (%.0f %.0f %.0f); shape vtable %08lX cull %ld", ref->refID, plane ? "plane" : "multibound", node, node ? *(UInt32*)node : 0,
+					ref->baseForm ? ref->baseForm->typeID : 0, ref->posX, ref->posY, ref->posZ, shape && !IsBadReadPtr(shape, 12) ? *(UInt32*)shape : 0, shape && !IsBadReadPtr(shape, 12) ? *(SInt32*)(shape + 8) : -1);
+				if (node && (off || on)) *(UInt32*)(node + 0x30) = off ? *(UInt32*)(node + 0x30) | 1 : *(UInt32*)(node + 0x30) & ~1u;
+			}
+		Log("  occ: %d occlusion plane(s), %d multibound(s), %d reference(s) inside a multibound%s", planes, bounds, members, off ? "; nodes left out" : on ? "; nodes put back" : "");
+	}
+	else if (!strcmp(command, "glow"))
+		OutlineDump();
+	else if (sscanf(command, "bones %lx", &offset) == 1)
+	{
+		// Debug: an actor's scene nodes, four deep, with where each is in the world and its bound.
+		TESForm* form = LookupFormByID(offset);
+		struct Walk { static void Node(UInt8* n, int depth)
+		{
+			if (!n || depth > 4 || IsBadReadPtr(n, 0xA8)) return;
+			const char* name = *(const char**)(n + 8);
+			float* at = (float*)(n + 0x8C), *bound = *(float**)(n + 0x20);
+			Log("  %*s%s at (%.0f %.0f %.0f) bound (%.0f %.0f %.0f) r %.0f", depth * 2, "", name && !IsBadStringPtrA(name, 64) ? name : "?", at[0], at[1], at[2],
+				bound ? bound[0] : 0, bound ? bound[1] : 0, bound ? bound[2] : 0, bound ? bound[3] : 0);
+			if (!((void* (__thiscall*)(void*))(*(void***)n)[3])(n)) return;
+			UInt8** children = *(UInt8***)(n + 0xA0);
+			for (UInt16 i = 0; children && i < *(UInt16*)(n + 0xA6); ++i) Node(children[i], depth + 1);
+		} };
+		if (form) { TESObjectREFR* r = (TESObjectREFR*)form; Log("  bones of %08lX at (%.0f %.0f %.0f)", offset, r->posX, r->posY, r->posZ); Walk::Node(SceneNode(r), 0); }
+	}
+	else if (sscanf(command, "face %lx", &offset) == 1 && player)
+	{
+		// Turn the player to face an actor in the cell and level the aim.
+		for (TESObjectREFR* a : NearbyActors())
+			if (a->refID == offset)
+			{
+				player->rotZ = atan2f(a->posX - player->posX, a->posY - player->posY);
+				player->rotX = 0;
+				g_playerTarget = a;
+				Log("  facing %08lX at distance %.0f", a->refID, sqrtf((a->posX - player->posX) * (a->posX - player->posX)
+					+ (a->posY - player->posY) * (a->posY - player->posY)));
+			}
+	}
+	else if (!strncmp(command, "celllight ", 10) && player && player->parentCell)
+	{
+		// "!celllight r g b fogNear fogFar": rewrite the interior cell's ambient colour and fog range.
+		// Layout from ButcherPeteFOSE: cell flags +0x24 (bit 0 = interior), lighting data pointer +0x44
+		// (ambient RGBA, directional RGBA, fog RGBA, fog near, fog far).
+		UInt8* cell = (UInt8*)player->parentCell;
+		UInt8* light = *(UInt8**)(cell + 0x44);
+		int r, g, b;
+		float fogNear, fogFar;
+		if ((*(UInt32*)(cell + 0x24) & 1) && light && sscanf(command + 10, "%d %d %d %f %f", &r, &g, &b, &fogNear, &fogFar) == 5)
+		{
+			Log("  cell light was: ambient %d %d %d, directional %d %d %d, fog %d %d %d near %.0f far %.0f",
+				light[0], light[1], light[2], light[4], light[5], light[6], light[8], light[9], light[10],
+				*(float*)(light + 12), *(float*)(light + 16));
+			light[0] = (UInt8)r; light[1] = (UInt8)g; light[2] = (UInt8)b;
+			*(float*)(light + 12) = fogNear;
+			*(float*)(light + 16) = fogFar;
+		}
+		else
+			Log("  not an interior cell, or bad arguments");
+	}
+	else if (sscanf(command, "actions %d", &seconds) == 1)
+		g_actionsUntil = GetTickCount() + seconds * 1000;
+	else if (sscanf(command, "track %d", &seconds) == 1)
+	{
+		g_trackLast.clear();
+		g_trackNext = GetTickCount();
+		g_trackUntil = g_trackNext + seconds * 1000;
+	}
+	else if (!strncmp(command, "nearest ", 8) || !strncmp(command, "all ", 4) || !strncmp(command, "ref ", 4))
+	{
+		// Run a console line on actors in the cell:
+		//   "!nearest N <line>" the N nearest, "!all <line>" every one, "!ref <hex ref id> <line>" one by id.
+		int count = 9999, used = 0;
+		UInt32 refID = 0;
+		const char* line = command + 4;
+		if (command[0] == 'n')
+		{
+			sscanf(command + 8, "%d%n", &count, &used);
+			line = command + 8 + used + 1;
+		}
+		else if (command[0] == 'r')
+		{
+			sscanf(command + 4, "%lx%n", &refID, &used);
+			line = command + 4 + used + 1;
+		}
+		int ran = 0;
+		for (TESObjectREFR* a : NearbyActors())
+		{
+			if (ran >= count) break;
+			if (refID && a->refID != refID) continue;
+			RunConsoleLine(line, a);
+			++ran;
+		}
+		Log("  ran '%s' on %d actor(s)", line, ran);
+	}
+	else if (sscanf(command, "watchroom %d", &seconds) == 1 && player)
+	{
+		// Which code writes the cull result of the room the player is in? (layouts: see "!rooms")
+		UInt8* scene = *(UInt8**)0x0116EFB8;
+		UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
+		int guard = 0;
+		for (UInt8** node = graph ? *(UInt8***)(graph + 0x20) : nullptr; node && guard < 500 && !IsBadReadPtr(node, 12); node = (UInt8**)node[0], ++guard)
+		{
+			UInt8* room = node[2];
+			UInt8* bound = room && !IsBadReadPtr(room, 0xB0) ? *(UInt8**)(room + 0xAC) : nullptr;
+			UInt8* shape = bound && !IsBadReadPtr(bound, 0x10) ? *(UInt8**)(bound + 0x0C) : nullptr;
+			if (!shape || IsBadReadPtr(shape, 0x24)) continue;
+			float* c = (float*)(shape + 0x0C);
+			if (fabsf(player->posX - c[0]) > c[3] || fabsf(player->posY - c[1]) > c[4] || fabsf(player->posZ + 60 - c[2]) > c[5]) continue;
+			Log("  watchroom: room %p shape %p", room, shape);
+			WatchAdd(shape + 8, 4, "room.cull");
+			WatchStart();
+			g_watchStopAt = GetTickCount() + seconds * 1000;
+			break;
+		}
+	}
+	else if (sscanf(command, "watchplayer %lx %lx %d", &offset, &length, &seconds) == 3 && player)
+	{
+		// Which code writes this part of the player object? e.g. "!watchplayer 5A8 4 8"
+		WatchAdd((UInt8*)player + offset, length, "player");
+		WatchStart();
+		g_watchStopAt = GetTickCount() + seconds * 1000;
+	}
+	else if (sscanf(command, "watchcam %d", &seconds) == 1 && camera)
+	{
+		// Which code moves the camera each frame?
+		UInt8* node = *(UInt8**)(camera + 0x18);
+		LogTransform("camera local", camera, 0x34);
+		LogTransform("camera world", camera, 0x68);
+		const float* f = (const float*)(camera + 0xDC);
+		Log("  frustum l %.3f r %.3f t %.3f b %.3f near %.1f far %.0f ortho %d", f[0], f[1], f[2], f[3], f[4], f[5], camera[0xF4]);
+		WatchAdd(camera + 0x34, 0x34, "camera.local");
+		WatchAdd(camera + 0x68, 0x34, "camera.world");
+		WatchAdd(camera + 0xDC, 0x1C, "camera.frustum");
+		if (node)
+		{
+			LogTransform("parent local", node, 0x34);
+			WatchAdd(node + 0x34, 0x34, "parent.local");
+		}
+		WatchStart();
+		g_watchStopAt = GetTickCount() + seconds * 1000;
+	}
+	else
+		Log("unknown debug command or no camera: %s", command);
+}
+
+float ActorValue(TESObjectREFR* actor, UInt32 code)
+{
+	return ((Actor*)actor)->avOwner.Fn_03((void*)code);	// current value; checked in game for Health (16)
+}
+
+// The game's own condition functions, called through FOSE's command table by script name.
+static FOSECommandTableInterface* g_commands = nullptr;
+double Condition(const char* name, TESObjectREFR* ref, void* arg)
+{
+	static std::map<std::string, const CommandInfo*> cache;
+	const CommandInfo*& info = cache[name];
+	if (!info && g_commands) info = g_commands->GetByName(name);
+	double result = 0;
+	if (info && info->eval) info->eval(ref, arg, nullptr, &result);
+	return result;
+}
+
+// ---- autoexec: console lines run once the main menu is up -------------------
+// Lines of Data\FOSE\Plugins\isometric_autoexec.txt. "wait N" pauses N seconds
+// (cell loads are asynchronous); lines starting with ';' are comments.
+static FILE* g_autoexec = nullptr;
+static DWORD g_autoexecResumeAt = 0;
+static bool g_autoexecOpened = false;
+
+static void AutoexecTick()
+{
+	if (!g_autoexecOpened)
+	{
+		// Not IsMenuVisible: FOSE's g_MenuVisibilityArray address reads constant garbage on this exe
+		// (seen 2026-11-17). The start menu object exists from UI init until a game is entered.
+		if (!InterfaceManager::GetSingleton() || !InterfaceManager::GetMenuByType(kMenuType_Start))
+			return;
+		g_autoexecOpened = true;
+		g_autoexec = fopen((g_gameDir + "Data\\FOSE\\Plugins\\isometric_autoexec.txt").c_str(), "r");
+		Log("main menu reached; autoexec %s", g_autoexec ? "found" : "not present");
+		g_autoexecResumeAt = GetTickCount() + 1000;
+	}
+	if (GetTickCount() < g_autoexecResumeAt)
+		return;
+	if (!g_autoexec)
+	{
+		// More lines for a game that is running (tools/more.sh): isometric_more.txt is taken and run the same way.
+		std::string more = g_gameDir + "Data\\FOSE\\Plugins\\isometric_more.txt", taken = more + ".run";
+		g_autoexecResumeAt = GetTickCount() + 500;
+		remove(taken.c_str());
+		if (rename(more.c_str(), taken.c_str()) || !(g_autoexec = fopen(taken.c_str(), "r")))
+			return;
+	}
+
+	char line[512];
+	if (!fgets(line, sizeof(line), g_autoexec))
+	{
+		fclose(g_autoexec);
+		g_autoexec = nullptr;
+		Log("autoexec done");
+		return;
+	}
+	line[strcspn(line, "\r\n")] = 0;
+	if (!line[0] || line[0] == ';')
+		return;
+
+	int seconds = 0;
+	if (sscanf(line, "wait %d", &seconds) == 1)
+	{
+		g_autoexecResumeAt = GetTickCount() + seconds * 1000;
+		return;
+	}
+	Log("autoexec: %s", line);
+	if (line[0] == '!')
+		DebugCommand(line + 1);
+	else
+		RunConsoleLine(line);
+}
+
+// ---- main-thread tick --------------------------------------------------------
+// shortcut: a 16 ms window timer, not a per-frame hook, so it is not frame-exact
+// and stops while a modal dialog owns the pump. Replace with a main-loop or
+// Present hook when the camera work (spike S1) needs per-frame timing.
+// A watchdog for hangs: the game hung for good on the loading screen after the ending, with the mode on only
+// (2026-11-25; not responding, no CPU use). If the frame stops for 15 s it logs once where the main thread
+// waits: its instruction pointer and the return addresses on its stack.
+static void LogStackIntoExe(const UInt32* sp, const char* tag, const UInt32* top, bool plugin);	// below, by the crash logger
+static volatile DWORD g_lastBeat = 0;
+static DWORD WINAPI Watchdog(LPVOID)
+{
+	bool told = false;
+	for (;;)
+	{
+		Sleep(2000);
+		if (!g_mainThread || !g_lastBeat) continue;
+		if (GetTickCount() - g_lastBeat < 15000) { told = false; continue; }
+		if (told) continue;
+		told = true;
+		// Every thread of the game but this one (the main thread first): which holds what the main one waits for.
+		Log("watchdog: no frame for %lu s", (GetTickCount() - g_lastBeat) / 1000);
+		std::vector<DWORD> ids = { g_mainThread };
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		THREADENTRY32 te = { sizeof te };
+		for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+			if (te.th32OwnerProcessID == GetCurrentProcessId() && te.th32ThreadID != GetCurrentThreadId() && te.th32ThreadID != g_mainThread) ids.push_back(te.th32ThreadID);
+		CloseHandle(snap);
+		for (DWORD id : ids)
+		{
+			HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id);
+			if (!t) continue;
+			SuspendThread(t);
+			CONTEXT c = {};
+			c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+			if (GetThreadContext(t, &c))
+			{
+				Log("watchdog: thread %lu%s at eip %08lX esp %08lX", id, id == g_mainThread ? " (main)" : "", c.Eip, c.Esp);
+				LogStackIntoExe((const UInt32*)c.Esp, "hang stack", (const UInt32*)(c.Esp + 0x8000), true);
+			}
+			ResumeThread(t);
+			CloseHandle(t);
+		}
+	}
+}
+
+static void Tick()
+{
+	if (!g_mainThread) { g_mainThread = GetCurrentThreadId(); CloseHandle(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr)); }
+	g_lastBeat = GetTickCount();
+	MarkRunning();
+	// Menu transitions in the log give tests a timeline (and prove MenuVisible on this exe).
+	static const UInt32 watched[] = { kMenuType_Start, kMenuType_Loading, kMenuType_HUDMain, kMenuType_Message, kMenuType_Dialog,	// Dialog: tools/talk.sh stops clicking when the talk is over
+		kMenuType_Inventory, kMenuType_Stats, kMenuType_Map, kMenuType_LevelUp,	// the Pip-Boy pages and the level-up page (it blocks saving)
+		kMenuType_Quantity };	// "how many?"
+	static bool was[10];
+	for (int i = 0; i < 10; ++i)
+	{
+		bool now = MenuVisible(watched[i]);
+		if (now != was[i])
+		{
+			Log("menu %lX %s", watched[i], now ? "shown" : "hidden");
+			if (now && watched[i] == kMenuType_Message) g_messageShownAt = GetTickCount();
+			if (now && watched[i] == kMenuType_Loading)
+			{
+				// A load: every actor and object pointer is stale, and the cell is set up afresh after it.
+				CombatReset();
+				ExploreReset();
+				MinimapReset();
+				OutlineReset();
+				g_lookOn = false;
+				RestoreCellLight();
+				ClearGoal();
+				g_setupCell = nullptr;
+			}
+		}
+		was[i] = now;
+	}
+	// The Pip-Boy's pages (items, stats, map) are drawn on the 3D Pip-Boy, which the isometric camera
+	// never looks at: the screen went blank. With the game's own setting "bUsePipboyMode:Pipboy" off
+	// (its value byte is at 0x01077610, found through the name string) they are plain panels over the
+	// view, but then the HUD and every other menu stop drawing. So it is off only while a page is open.
+	static const UInt8 pipboyModeDefault = *(UInt8*)0x01077610;
+	bool page = MenuVisible(kMenuType_Inventory) || MenuVisible(kMenuType_Stats) || MenuVisible(kMenuType_Map)
+		|| MenuVisible(kMenuType_Repair);	// the game's own list of Pip-Boy pages (0x0061EAD0)
+	// A message box over a page (fast travel's "Do you want to travel to ...?") is not drawn while the
+	// setting is off: the page gives way to it while it is open.
+	// So is the pause menu, which Esc opens over a page: drawn nowhere, the game looked stuck under the
+	// page until Tab (Germantown police station, Canterbury Commons, 2026-12-03).
+	// The same for "how many?" (dropping a stack, right button): drawn nowhere while the setting is off.
+	g_flatPipboy = g_iso && page && !MenuVisible(kMenuType_Message) && !MenuVisible(kMenuType_Start) && !MenuVisible(kMenuType_Quantity);
+	// A message box by itself (the add-ons' notices on leaving Vault 101, 2026-11-23) follows the pointer
+	// too, so that the arrow does not jump to wherever the game's own cursor last was; the game draws its
+	// cursor there, so the Windows one is not shown on top of it (g_gameCursorShown).
+	g_pointerMenu = g_flatPipboy || (g_iso && (MenuVisible(kMenuType_Dialog) || MenuVisible(kMenuType_Message) || MenuVisible(kMenuType_Quantity)));	// not the terminal: its entries did not answer a copied pointer (tried 2026-11-24); it keeps the game's own cursor
+	g_gameCursorShown = g_iso && MenuVisible(kMenuType_Message) && !page && !MenuVisible(kMenuType_Dialog);
+	// The world map moves its own pointer (MM_WorldMapCursor) from the game's mouse input, which
+	// "DisableMouse" (IsoSetup) turns off so that the mouse does not turn the player: given back while
+	// the map page is open, where nothing turns.
+	bool wantMapMouse = g_iso && (MenuVisible(kMenuType_Map) || MenuVisible(kMenuType_LockPick));
+	if (wantMapMouse != g_mapMouse)
+	{
+		g_mapMouse = wantMapMouse;
+		if (g_mapMouse || g_iso) RunConsoleLine(g_mapMouse ? "EnableMouse" : "DisableMouse");	// the mode switched off with the page open has given everything back
+		Log("map: game mouse %s", g_mapMouse ? "on" : "off");
+	}
+	// The lock's torque is W, S, A or D (its help says so), and the mode disables Backward and the two
+	// strafes for its own walking: only W turned a lock (Anchorage's Field Storage, 2026-11-25). Given
+	// back while the lock-picking screen is open.
+	bool wantLockKeys = g_iso && MenuVisible(kMenuType_LockPick);
+	if (wantLockKeys != g_lockKeys)
+	{
+		g_lockKeys = wantLockKeys;
+		if (g_lockKeys || g_iso)
+			for (const char* line : g_lockKeys ? std::initializer_list<const char*>{ "EnableControl 1", "EnableControl 2", "EnableControl 3" }
+				: std::initializer_list<const char*>{ "DisableControl 1", "DisableControl 2", "DisableControl 3" })
+				RunConsoleLine(line);
+		Log("lock: torque keys %s", g_lockKeys ? "given back" : "taken again");
+	}
+	*(UInt8*)0x01077610 = g_flatPipboy ? 0 : pipboyModeDefault;
+	// World map clicks: the map fast-travels only if its picture did not move between the button going
+	// down and coming up (MapMenu click handler 0x00667730, case 0x16: picture x, y against +0x110,
+	// +0x114). Its own press handler (0x0065D280), which stores them, is not reached on the flat page,
+	// so the stale values made every click count as a drag. Stored here on the press instead.
+	static bool mapPressWas = false;
+	bool mapPress = g_iso && MenuVisible(kMenuType_Map) && !MenuVisible(kMenuType_Message) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000);
+	if (mapPress && !mapPressWas)
+	{
+		UInt8* menu = (UInt8*)InterfaceManager::GetMenuByType(kMenuType_Map);
+		Tile* picture = menu ? FindTile((Tile*)((Menu*)menu)->tileMenu, "MM_WorldMap_ParentImage", 0) : nullptr;
+		Tile::Value* x = picture ? picture->GetValue(kTileValue_x) : nullptr;
+		Tile::Value* y = picture ? picture->GetValue(kTileValue_y) : nullptr;
+		if (x && y)
+		{
+			*(float*)(menu + 0x110) = x->num;
+			*(float*)(menu + 0x114) = y->num;
+		}
+	}
+	// The flat page's click never reaches the map's travel step either: on the release, over a marker
+	// (+0xC4) on the world map tab (+0x70 == 0x1D) with the picture where it was on the press, that step
+	// (the click handler with code 0x16) is called here; it asks "Do you want to travel to ...?" itself
+	// and gives the game's reasons when travel is not allowed.
+	if (!mapPress && mapPressWas && !MenuVisible(kMenuType_Message))
+	{
+		UInt8* menu = (UInt8*)InterfaceManager::GetMenuByType(kMenuType_Map);
+		Tile* picture = menu ? FindTile((Tile*)((Menu*)menu)->tileMenu, "MM_WorldMap_ParentImage", 0) : nullptr;
+		Tile::Value* x = picture ? picture->GetValue(kTileValue_x) : nullptr;
+		Tile::Value* y = picture ? picture->GetValue(kTileValue_y) : nullptr;
+		if (x && y && *(UInt32*)(menu + 0x70) == 0x1D && *(UInt32*)(menu + 0xC4)
+			&& x->num == *(float*)(menu + 0x110) && y->num == *(float*)(menu + 0x114))
+		{
+			Log("map: travel asked for marker %08X", *(UInt32*)(menu + 0xC4));
+			// The second argument is the hovered marker's tile, as the game's own click passes it (case 4).
+			((void (__thiscall*)(void*, UInt32, void*))0x00667730)(menu, 0x16, *(void**)(menu + 0xC4));
+		}
+	}
+	mapPressWas = mapPress;
+	// Dropping from the flat items page. On a PC the right button drops the item under the pointer, but the
+	// game makes it Drop only while the Pip-Boy is in its 3D mode (InterfaceManager: key 0x80000008 becomes
+	// button 11 then), which the flat page turns off: nothing could be dropped (CheerfulOptimist, Nexus,
+	// 2026-12-17). The page's own Drop (click code 7 of 0x00654750) is pressed here; for a stack it asks
+	// "how many?" itself.
+	static bool dropPressWas = false;
+	bool dropPress = g_flatPipboy && MenuVisible(kMenuType_Inventory) && !MenuVisible(kMenuType_Quantity)
+		&& GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+	if (dropPress && !dropPressWas)
+		if (Menu* items = (Menu*)InterfaceManager::GetMenuByType(kMenuType_Inventory))
+		{
+			Log("drop: right button on the items page");	// vtable slot 3 (+0xC): HandleClick
+			((void (__thiscall*)(Menu*, UInt32, Tile*))(*(void***)items)[3])(items, 7, FindTile((Tile*)items->tileMenu, "IM_DropButton", 6));
+		}
+	dropPressWas = dropPress;
+
+	if (g_watchStopAt && GetTickCount() >= g_watchStopAt)
+	{
+		g_watchStopAt = 0;
+		WatchStop();
+	}
+	TrackTick();
+	NpcLogTick();
+	ModeTick();
+	CombatTick();
+	ExploreTick();
+	MinimapTick();
+	WatchConfig();
+	OutlineTick();
+	const std::string& hud = g_hudText[0].empty() ? g_hudText[1] : g_hudText[0];
+	TalkTick();
+	HudTick(hud);
+	if (hud != g_hudShown)
+	{
+		g_hudShown = hud;
+		SetWindowTextA(g_hwnd, hud.empty() ? "Fallout3" : ("Fallout3 - " + hud).c_str());
+	}
+	static bool rendererHooked = false;
+	if (!rendererHooked) rendererHooked = InstallRendererHook(true);
+	// The game hides the Windows cursor during play. Isometric mode needs it, so keep it shown
+	// while the mode is on (ShowCursor counts per thread, and this runs on the window's thread).
+	// shortcut: the plain Windows arrow; a drawn cursor that changes per action comes in Phase 3.
+	// "DisableControl 4" (Attack) takes the left mouse button away from the game, menus included:
+	// nothing in a menu could be clicked. So it is lifted while a menu is open.
+	bool blockAttack = !MenuMode();
+	if (g_iso && blockAttack != g_attackBlocked) RunConsoleLine(blockAttack ? "DisableControl 4" : "EnableControl 4");
+	g_attackBlocked = blockAttack;
+	bool wantCursor = g_iso && g_isoOrthoWidth > 0 && (!MenuMode() || (g_pointerMenu && !g_gameCursorShown));	// other menus draw their own cursor
+	CURSORINFO info = { sizeof(info) };
+	bool showing = GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING);
+	if (wantCursor && !showing)
+		for (int i = 0; i < 16 && ShowCursor(TRUE) < 0; ++i) {}
+	// Set here every tick as well as on WM_SETCURSOR: that message did not arrive in a test with the
+	// pointer moved by SendInput (2026-11-23), and the pointer stayed whatever it last was.
+	if (wantCursor && GetCursor() != OwnCursor()) SetCursor(OwnCursor());
+	if (wantCursor != g_cursorWanted)
+	{
+		if (!wantCursor)
+			for (int i = 0; i < 16 && ShowCursor(FALSE) >= 0; ++i) {}
+		g_cursorWanted = wantCursor;
+		Log("cursor %s (was showing: %d)", wantCursor ? "wanted" : "released", showing);
+		// Why: the mode's state and the menus the game has open.
+		std::string open;
+		char one[8];
+		for (UInt32 type = kMenuType_Min; type <= kMenuType_Max; ++type)
+			if (MenuVisible(type)) { sprintf(one, " %lX", type); open += one; }
+		Log("cursor:   mode %d, view width %.0f, menus open:%s", g_iso, g_isoOrthoWidth, open.c_str());
+		// The game's menu mode (0x00619160) is the interface manager's +0xC not 1, or the object at 0x0107A81C
+		// (its update at 0x006F3F70, switched on by the byte at 0x0107A820) busy: +0x34 = -1 and one of +8, +9,
+		// +0x38. A pause after attacks took the pointer with no menu open (user, 2026-12-16): which of them.
+		UInt8* manager = *(UInt8**)0x01075B24;
+		UInt8* other = *(UInt8**)0x0107A81C;
+		Log("cursor:   menu mode %d: interface +0xC %d; 0x0107A820 %d, object %p%s", (int)MenuMode(), manager ? *(int*)(manager + 0xC) : -99,
+			*(UInt8*)0x0107A820, other, other ? "" : " (none)");
+		if (other) Log("cursor:   object +8 %d +9 %d +0x34 %d +0x38 %d; window in front %d", other[8], other[9], *(int*)(other + 0x34), other[0x38], GetForegroundWindow() == g_hwnd);
+	}
+	// shortcut: Forward is held through FOSE's HoldKey script command (scancode 17 = W), which
+	// assumes the default binding. Call the engine's movement input directly in Phase 2.
+	if (g_iso && g_wantForward != g_forwardHeld)
+	{
+		g_forwardHeld = g_wantForward;
+		RunConsoleLine(g_forwardHeld ? "HoldKey 17" : "ReleaseKey 17");
+	}
+	AutoexecTick();
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	static bool timerSet = false;
+	if (!timerSet)
+	{
+		timerSet = true;
+		SetTimer(hwnd, kTimerId, 16, nullptr);	// must be called on the window's own thread
+		Log("tick timer set on thread %lu", GetCurrentThreadId());
+	}
+	if (g_keepActive && ((msg == WM_ACTIVATEAPP && !wp) || (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) || msg == WM_KILLFOCUS))
+		return 0;
+	if (msg == WM_TIMER && wp == kTimerId)
+	{
+		Tick();
+		return 0;
+	}
+	if (msg == WM_MOUSEWHEEL && g_iso && g_isoBaseWidth > 0 && !MenuMode())
+	{
+		UInt8* input = *(UInt8**)0x011795C4;
+		bool hasDiMouse = input && !IsBadReadPtr(input + 0x30, 4) && *(void**)(input + 0x30) != nullptr;
+		if (!hasDiMouse)
+		{
+			NudgeZoom((float)GET_WHEEL_DELTA_WPARAM(wp) / 120.0f);
+			return 0;
+		}
+	}
+	if (g_iso && g_config.keyHighlight == VK_MENU && msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU)
+		return 0;
+	if (g_iso && g_config.keyHighlight == VK_MENU && (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wp == VK_MENU)
+		return 0;
+	if (msg == WM_SETCURSOR && g_cursorWanted && LOWORD(lp) == HTCLIENT)
+	{
+		SetCursor(OwnCursor());
+		return TRUE;
+	}
+	return IsWindowUnicode(hwnd) ? CallWindowProcW(g_oldWndProc, hwnd, msg, wp, lp)
+								 : CallWindowProcA(g_oldWndProc, hwnd, msg, wp, lp);
+}
+
+static BOOL CALLBACK FindGameWindow(HWND hwnd, LPARAM out)
+{
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd))
+		return TRUE;
+	*(HWND*)out = hwnd;
+	return FALSE;
+}
+
+static DWORD WINAPI HookWindowThread(LPVOID)
+{
+	HWND hwnd = nullptr;
+	while (!hwnd)
+	{
+		Sleep(100);
+		EnumWindows(FindGameWindow, (LPARAM)&hwnd);
+	}
+	char cls[64] = "";
+	GetClassNameA(hwnd, cls, sizeof(cls));
+	Log("game window %p class '%s'", hwnd, cls);
+	g_hwnd = hwnd;
+	g_oldWndProc = (WNDPROC)(IsWindowUnicode(hwnd)
+		? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)WndProc)
+		: SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)WndProc));
+	return 0;
+}
+
+// ---- exit and crash trace ----------------------------------------------------
+// Logs values on the current stack that look like return addresses into the game exe.
+// The exe has no frame pointers, so this is a scan, not a walk: expect some stale entries.
+// Return addresses on a stack from sp up (top: the stack's base; null = this thread's), into the exe's code
+// or, with plugin set, into this plugin's code too.
+static void LogStackIntoExe(const UInt32* sp, const char* tag, const UInt32* top, bool plugin)
+{
+	auto code = [](const UInt8* base, UInt32* lo, UInt32* hi) {
+		const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+		*lo = (UInt32)base + nt->OptionalHeader.BaseOfCode;
+		*hi = *lo + nt->OptionalHeader.SizeOfCode;
+	};
+	UInt32 lo, hi, plo = 0, phi = 0;
+	code((const UInt8*)GetModuleHandle(nullptr), &lo, &hi);
+	HMODULE self = nullptr;
+	if (plugin && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&LogStackIntoExe, &self)) code((const UInt8*)self, &plo, &phi);
+	if (!top) top = (const UInt32*)((NT_TIB*)NtCurrentTeb())->StackBase;
+	for (int n = 0; sp < top && n < 48 && !IsBadReadPtr(sp, 4); ++sp)
+	{
+		UInt32 v = *sp;
+		if (v >= plo + 8 && v < phi) { Log("  %s %08lX (plugin +%lX)", tag, v, v - (UInt32)self); ++n; continue; }
+		if (v < lo + 8 || v >= hi) continue;
+		const UInt8* p = (const UInt8*)v;
+		if (p[-5] == 0xE8 || (p[-6] == 0xFF && p[-5] == 0x15) || p[-2] == 0xFF || p[-3] == 0xFF)
+		{
+			Log("  %s %08lX", tag, v);
+			++n;
+		}
+	}
+}
+
+// FOSE's prefix pins _WIN32_WINNT to Windows 2000, which hides this XP-era declaration.
+extern "C" __declspec(dllimport) PVOID WINAPI AddVectoredExceptionHandler(ULONG first, LONG (CALLBACK* handler)(EXCEPTION_POINTERS*));
+
+static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* e)
+{
+	if (WatchHandle(e))
+		return EXCEPTION_CONTINUE_EXECUTION;
+	static int count = 0;
+	const EXCEPTION_RECORD* r = e->ExceptionRecord;
+	if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && count++ < 3)
+	{
+		// Which module the fault is in, as module+offset (one at 734E4F96 outside the exe, 2026-11-25).
+		HMODULE module = nullptr;
+		char path[MAX_PATH] = "?";
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)r->ExceptionAddress, &module))
+			GetModuleFileNameA(module, path, sizeof path);
+		const char* name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
+		Log("access violation at eip %08lX (%s+%lX) %s address %08lX", (UInt32)r->ExceptionAddress, name,
+			(UInt32)r->ExceptionAddress - (UInt32)module, r->ExceptionInformation[0] ? "writing" : "reading", (UInt32)r->ExceptionInformation[1]);
+		LogStackIntoExe((const UInt32*)e->ContextRecord->Esp, "crash stack", nullptr, false);
+	}
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID processEnding)
+{
+	if (reason == DLL_PROCESS_DETACH && processEnding)
+	{
+		Log("process exiting on thread %lu", GetCurrentThreadId());
+		if (!g_autoexecOpened)	// quit before the main menu: record who called exit
+			LogStackIntoExe((const UInt32*)_AddressOfReturnAddress(), "exit stack", nullptr, false);
+	}
+	return TRUE;
+}
+
+// ---- FOSE entry points -------------------------------------------------------
+extern "C" {
+
+__declspec(dllexport) bool FOSEPlugin_Query(const FOSEInterface* fose, PluginInfo* info)
+{
+	info->infoVersion = PluginInfo::kInfoVersion;
+	info->name = "isometric";
+	info->version = kPluginVersion;
+	// Every engine address in this plugin is for this one exe build.
+	return !fose->isEditor && fose->runtimeVersion == FALLOUT_VERSION;
+}
+
+__declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* fose)
+{
+	// The game folder from the exe's own path: FOSEInterface::GetRuntimeDirectory came with FOSE 1.3, and on
+	// an older FOSE that slot is past the end of its interface, so the call crashed inside Load ("disabled,
+	// fatal error occurred while loading plugin", a GOG player's fose.log, Nexus 2026-12-18).
+	char exe[MAX_PATH] = "";
+	GetModuleFileNameA(nullptr, exe, MAX_PATH);
+	g_gameDir.assign(exe, strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe);
+	g_log = fopen((g_gameDir + "isometric.log").c_str(), "w");
+	Log("isometric v%lu loaded; fose %08lX runtime %08lX imagebase %p",
+		kPluginVersion, fose->foseVersion, fose->runtimeVersion, GetModuleHandle(nullptr));
+
+	AddVectoredExceptionHandler(1, CrashLogger);
+	ApplySkin(g_gameDir);
+	InstallCameraHook();
+	InstallProjectileHook();
+	g_commands = (FOSECommandTableInterface*)fose->QueryInterface(kInterface_CommandTable);
+	LoadConfig();
+	CloseHandle(CreateThread(nullptr, 0, HookWindowThread, nullptr, 0, nullptr));
+	return true;
+}
+
+}
