@@ -4278,12 +4278,13 @@ __declspec(dllexport) bool SE_PLUGIN(Query)(const SE_INTERFACE* se, PluginInfo* 
 
 __declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 {
-	// The game folder from the exe's own path: FOSEInterface::GetRuntimeDirectory came with FOSE 1.3, and on
-	// an older FOSE that slot is past the end of its interface, so the call crashed inside Load ("disabled,
-	// fatal error occurred while loading plugin", a GOG player's fose.log, Nexus 2026-12-18).
-	char exe[MAX_PATH] = "";
-	GetModuleFileNameA(nullptr, exe, MAX_PATH);
-	g_gameDir.assign(exe, strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe);
+	// The game folder. FOSEInterface::GetRuntimeDirectory came with FOSE 1.3: on an older FOSE that slot is past the
+	// end of its interface, and calling it crashed Load ("disabled, fatal error occurred while loading plugin", a
+	// GOG player's fose.log, Nexus 2026-12-18), so there the paths are relative to the working folder, the game's.
+	// Not the exe's path from GetModuleFileName: that, at load, is what BitDefender's Gen:Variant.Jaik heuristic
+	// took for malware in 0.1.6 and 0.1.6.1, and Nexus quarantined them (VirusTotal, 2026-12-19).
+	const char* dir = G(se->SE_VERSION >= 0x01030020, true) ? se->GetRuntimeDirectory() : nullptr;	// FOSE 1.3 beta 2
+	g_gameDir = dir ? dir : "";
 	g_log = fopen((g_gameDir + "isometric.log").c_str(), "w");
 	Log("isometric v%lu loaded (%s); script extender %08lX runtime %08lX imagebase %p",
 		kPluginVersion, G("Fallout 3", "New Vegas"), se->SE_VERSION, se->runtimeVersion, GetModuleHandle(nullptr));

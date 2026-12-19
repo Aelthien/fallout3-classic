@@ -1,6 +1,6 @@
 # Fallout New Vegas Classic
 
-Version 0.1.6.1, experimental: the first New Vegas release, for New Vegas and for Tale of Two Wastelands.
+Version 0.1.6.2, experimental: the first New Vegas release, for New Vegas and for Tale of Two Wastelands.
 Plays Fallout: New Vegas the way Fallout 1 and 2 played: a fixed top-down view at their own angle,
 turn-based fights with action points, and the game's own interface. It is the same mod as Fallout 3
 Classic, built for New Vegas.

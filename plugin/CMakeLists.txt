@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(isometric CXX)
+project(isometric CXX RC)
 
 # FOSE source copied from the game folder by Phase 0 (see PLAN.md); not in git.
 set(FOSE_ROOT ${CMAKE_SOURCE_DIR}/../extern/fose_src)
@@ -30,7 +30,7 @@ set(FOSE_SRC
 add_executable(turns_test test/turns_test.cpp test/nav_test.cpp)
 add_custom_command(TARGET turns_test POST_BUILD COMMAND turns_test)
 
-set(PLUGIN_SRC src/main.cpp src/minimap.cpp src/watch.cpp src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp)
+set(PLUGIN_SRC src/main.cpp src/minimap.cpp src/watch.cpp src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp src/version.rc)
 add_library(isometric SHARED ${PLUGIN_SRC} ${FOSE_SRC})
 add_dependencies(isometric turns_test)
 target_include_directories(isometric PRIVATE src ${FOSE_ROOT} ${FOSE_ROOT}/fose ${FOSE_ROOT}/fose/fose)
@@ -39,7 +39,7 @@ target_compile_definitions(isometric PRIVATE
     FALLOUT_VERSION=0x01070030   # 1.7.0.3, the only build FOSE supports ("1_7ng" is the German no-gore exe, not 1.7.0.4)
     _CRT_SECURE_NO_WARNINGS
     NOMINMAX)
-target_compile_options(isometric PRIVATE /FIprefix.h /W3 /wd4996)
+target_compile_options(isometric PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/FIprefix.h /W3 /wd4996>)
 # Static CRT: players need no VC++ redistributable.
 set_property(TARGET isometric PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -83,7 +83,7 @@ target_compile_definitions(isometric_nv PRIVATE
     RUNTIME_VERSION=0x040020D0   # New Vegas 1.4.0.525, the version xNVSE supports
     _CRT_SECURE_NO_WARNINGS
     )
-target_compile_options(isometric_nv PRIVATE /FIprefix.h /W3 /wd4996 /std:c++latest /permissive /Zc:__cplusplus)
+target_compile_options(isometric_nv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/FIprefix.h /W3 /wd4996 /std:c++latest /permissive /Zc:__cplusplus>)
 set_property(TARGET isometric_nv PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 else()
     message(STATUS "extern/xnvse not found: isometric_nv (New Vegas) is not built")
