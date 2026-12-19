@@ -84,7 +84,7 @@ static void StripStoppedNow()
 		TESForm* shader = shaderEffect ? *(TESForm**)(e + 0x30) : nullptr;
 		if (!shader || !e[0x24] || !*(void**)(e + 0x1C)) continue;	// not a glow, not stopped, or already clean
 		if (std::find(g_shader, g_shader + kEdges, shader->refID) == g_shader + kEdges) continue;	// not ours
-		((CleanFn)(*(void***)e)[0xC4 / 4])(e);
+		((CleanFn)(*(void***)e)[G(0xC4, 0xC8) / 4])(e);	// New Vegas 0x00821BD0, ResetTargetPointer: its +0xC4 is Init
 	}
 }
 

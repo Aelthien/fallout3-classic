@@ -1537,6 +1537,36 @@ __declspec(naked) static void PickBoundsHook()
 	}
 }
 
+#ifdef GAME_NV
+// New Vegas's pick (PickMenus 0x007126C0, built /Od) keeps the rectangle in locals, [ebp-0x94] on (left,
+// top, right, bottom), and scales it itself only with an INI flag (0x011DB2CC, value at +4) and the
+// manager's +0x170 both set; otherwise it stays in the Pip-Boy screen's space, as in Fallout 3. At 4K the
+// quest list's rows answered neither hover nor click (2026-12-19). "cmp dword [ebp-0x94], 0" (7 bytes,
+// 0x00712C1B), where both ways meet, is replaced by a jump here.
+static void __cdecl AdjustPickBoundsNV(LONG* rect)
+{
+	UInt8* manager = *(UInt8**)0x011D8A80;
+	if (*(UInt8*)(0x011DB2CC + 4) && manager && manager[0x170]) return;	// the game scaled it already
+	AdjustScissor(rect);
+}
+
+__declspec(naked) static void PickBoundsHookNV()
+{
+	__asm
+	{
+		pushad
+		lea eax, [ebp - 0x94]
+		push eax
+		call AdjustPickBoundsNV
+		add esp, 4
+		popad
+		cmp dword ptr [ebp - 0x94], 0	// the replaced instruction
+		push 0x00712C22
+		ret
+	}
+}
+#endif
+
 // ---- the game's corner messages go to the bottom bar's log ------------------------------------------
 // The game shows "x was added", "you can't do that now" and the like through one function,
 // QueueUIMessage (0x0061B850; cdecl: text, emotion, icon path, sound, seconds). While the mode is on
@@ -1598,9 +1628,14 @@ static void InstallCameraHook()
 	if (*(UInt8*)G(0x00B0D970, 0x00B97D20) == 0xA1 && *(UInt32*)G(0x00B0D971, 0x00B97D21) == G(0x01175A98, 0x011FFA10))
 		WriteRelJump(G(0x00B0D970, 0x00B97D20), (UInt32)ScissorHook);
 	else Log("clip hook NOT installed: unexpected code at the scissor function");
-	// shortcut: New Vegas's menu pick scales the rectangle itself on scaled menus (0x007126C0, unoptimised, no
-	// such cmp to borrow); the Fallout 3 patch is left out there until a flat page at 4K shows it is needed.
-#ifndef GAME_NV
+#ifdef GAME_NV
+	if (*(UInt32*)0x00712C1B == 0xFF6CBD83 && *(UInt16*)0x00712C1F == 0xFFFF && *(UInt8*)0x00712C21 == 0)
+	{
+		WriteRelJump(0x00712C1B, (UInt32)PickBoundsHookNV);
+		SafeWrite16(0x00712C20, 0x9090);
+	}
+	else Log("pick hook NOT installed: unexpected code at 00712C1B");
+#else
 	if (*(UInt32*)0x00625259 == 0x17247C80 && *(UInt8*)0x0062525D == 0) WriteRelJump(0x00625259, (UInt32)PickBoundsHook);
 	else Log("pick hook NOT installed: unexpected code at 00625259");
 #endif

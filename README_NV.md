@@ -19,6 +19,9 @@ roof cut, bar, minimap); a new game from Vault 101 not tried yet. Keep a save fr
 - Fallout: New Vegas for PC, version **1.4.0.525** (the Steam and GOG releases).
 - **xNVSE** 6.4 or newer, from https://github.com/xNVSE/NVSE/releases. Start the game with
   `nvse_loader.exe` (or with the 4GB patcher, which starts xNVSE by itself).
+- **Recommended for stability:** the **4GB patcher** (Nexus Mods, New Vegas, mod 62552) and a heap
+  replacer or **NVTF (New Vegas Tick Fix)**. Unpatched New Vegas can crash in its own memory allocator
+  when loading busy interiors, with or without this mod.
 - For Tale of Two Wastelands, only what TTW itself needs: its own NVSE plugins (TTW NVSE plugin,
   JIP LN, JohnnyGuitar, lStewieAl's Tweaks, ShowOff), the 4GB patch and `bBackgroundLoadLipFiles=1` in
   `FalloutCustom.ini`. TTW names any that are missing in a message box when a save loads.
