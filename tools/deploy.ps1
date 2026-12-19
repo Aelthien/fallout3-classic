@@ -7,12 +7,21 @@ param(
     [switch]$Classic,         # also install the optional Fallout 1-style interface add-on (without it, it is taken out)
     [switch]$Trimetric,       # also install the optional trimetric camera add-on (without it, it is taken out)
     [switch]$Square,          # also install the optional isometric camera add-on, the square view (0.1.5)
-    [string]$Game = "C:\Program Files (x86)\Steam\steamapps\common\Fallout 3 goty"
+    [switch]$NV,              # New Vegas: isometric_nv.dll under xNVSE, its own menus and esp, no FO3MCM page
+    [string]$Game = $(if ($NV) { "C:\Program Files (x86)\Steam\steamapps\common\Fallout New Vegas" } else { "C:\Program Files (x86)\Steam\steamapps\common\Fallout 3 goty" })
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
-$plugins = Join-Path $Game "Data\FOSE\Plugins"
-$files = @("isometric.dll", "isometric.ini", "isometric_autoexec.txt")
+$plugins = Join-Path $Game $(if ($NV) { "Data\NVSE\Plugins" } else { "Data\FOSE\Plugins" })
+$dll = if ($NV) { "isometric_nv.dll" } else { "isometric.dll" }
+$menusBuilt = Join-Path $root $(if ($NV) { "menus_build_nv" } else { "menus_build" })
+$pluginList = Join-Path $env:LOCALAPPDATA $(if ($NV) { "FalloutNV\plugins.txt" } else { "Fallout3\plugins.txt" })
+$files = @($dll, "isometric.ini", "isometric_autoexec.txt")
+# An ini from plugin\, as it is for Fallout 3, renamed for New Vegas (tools\nv_text.ps1).
+function Copy-Ini([string]$name) {
+    if ($NV) { & (Join-Path $PSScriptRoot "nv_text.ps1") (Join-Path $root "plugin\$name") | Set-Content (Join-Path $plugins $name) -NoNewline -Encoding ascii }
+    else { Copy-Item (Join-Path $root "plugin\$name") $plugins -Force }
+}
 # What earlier versions put into Data and this one no longer builds: the classic interface's menu files,
 # the Pip-Boy pages (0.1 centred them in their files; the plugin places them now)
 # (the game's own come back from its archive) and their pictures. Taken out by these exact names only.
@@ -27,7 +36,7 @@ function Remove-Retired { foreach ($r in $retired) { Remove-Item (Join-Path (Spl
 if ($Remove) {
     foreach ($f in $files) { Remove-Item (Join-Path $plugins $f) -ErrorAction SilentlyContinue }
     # The menu files the mod put over Data\menus (the game's own stay in its archive).
-    $built = Join-Path $root "menus_build"
+    $built = $menusBuilt
     if (Test-Path $built) {
         Get-ChildItem $built -Recurse -File | ForEach-Object {
             Remove-Item (Join-Path (Split-Path (Split-Path $plugins)) $_.FullName.Substring($built.Length + 1)) -ErrorAction SilentlyContinue
@@ -53,7 +62,6 @@ if ($Remove) {
     Remove-Item (Join-Path $plugins "isometric_skins") -Recurse -ErrorAction SilentlyContinue
     # The mod's plugin file and its line in the game's plugin list.
     Remove-Item (Join-Path (Split-Path (Split-Path $plugins)) "Isometric.esp") -ErrorAction SilentlyContinue
-    $pluginList = Join-Path $env:LOCALAPPDATA "Fallout3\plugins.txt"
     if (Test-Path $pluginList) { Set-Content $pluginList (Get-Content $pluginList | Where-Object { $_ -ne "Isometric.esp" }) }
     "removed"; return
 }
@@ -64,18 +72,20 @@ if (-not $NoBuild) {
     if ($LASTEXITCODE) { throw "build failed" }
 }
 New-Item -ItemType Directory -Force $plugins | Out-Null
-Copy-Item (Join-Path $root "plugin\build\Release\isometric.dll") $plugins -Force
-Copy-Item (Join-Path $root "plugin\isometric.ini") $plugins -Force
+Copy-Item (Join-Path $root "plugin\build\Release\$dll") $plugins -Force
+Copy-Ini "isometric.ini"
 # The settings page for the Mod Configuration Menu (FO3MCM, Nexus Mods, Fallout 3, mod 27695), used when that is installed.
-$mcm = Join-Path (Split-Path (Split-Path $plugins)) "FO3MCM\Mods"
-New-Item -ItemType Directory -Force $mcm | Out-Null
-Copy-Item (Join-Path $root "plugin\FO3MCM\FalloutClassic.json") $mcm -Force
+if (-not $NV) {
+    $mcm = Join-Path (Split-Path (Split-Path $plugins)) "FO3MCM\Mods"
+    New-Item -ItemType Directory -Force $mcm | Out-Null
+    Copy-Item (Join-Path $root "plugin\FO3MCM\FalloutClassic.json") $mcm -Force
+}
 # The HUD's layout file: built from the game's own by tools\build_menus.py, copied over Data\menus.
 Remove-Retired
-python (Join-Path $root "tools\build_menus.py") | Out-Host
+python (Join-Path $root "tools\build_menus.py") $(if ($NV) { "nv" }) | Out-Host
 if ($LASTEXITCODE) { throw "menu build failed" }
 # (menus_build also holds the textures those files use, under textures\interface\isometric.)
-Copy-Item (Join-Path $root "menus_build\*") (Split-Path (Split-Path $plugins)) -Recurse -Force
+Copy-Item (Join-Path $menusBuilt "*") (Split-Path (Split-Path $plugins)) -Recurse -Force
 # The optional Fallout 1-style interface: its own folder of pictures, there only with -Classic.
 $classicDir = Join-Path (Split-Path (Split-Path $plugins)) "textures\interface\isometric\classic"
 Remove-Item $classicDir -Recurse -ErrorAction SilentlyContinue
@@ -84,13 +94,12 @@ if ($Classic) { Copy-Item (Join-Path $root "menus_build_classic\*") (Split-Path 
 Remove-Item (Join-Path $plugins "isometric_trimetric.ini") -ErrorAction SilentlyContinue
 if ($Trimetric) { Copy-Item (Join-Path $root "plugin\isometric_trimetric.ini") $plugins -Force }
 Remove-Item (Join-Path $plugins "isometric_square.ini") -ErrorAction SilentlyContinue
-if ($Square) { Copy-Item (Join-Path $root "plugin\isometric_square.ini") $plugins -Force }
+if ($Square) { Copy-Ini "isometric_square.ini" }
 # The mod's own records (tools\build_esp.py): Data\Isometric.esp, switched on in the game's plugin list.
 # Vortex writes that list too and may take the line out again when it next deploys.
 python (Join-Path $root "tools\build_esp.py") $Game | Out-Host
 if ($LASTEXITCODE) { throw "esp build failed" }
-Copy-Item (Join-Path $root "esp_build\Isometric.esp") (Split-Path (Split-Path $plugins)) -Force
-$pluginList = Join-Path $env:LOCALAPPDATA "Fallout3\plugins.txt"
+Copy-Item (Join-Path $root $(if ($NV) { "esp_build_nv\Isometric.esp" } else { "esp_build\Isometric.esp" })) (Split-Path (Split-Path $plugins)) -Force
 if ((Test-Path $pluginList) -and -not (Select-String -Path $pluginList -Pattern '^Isometric\.esp$' -Quiet)) {
     Add-Content -Path $pluginList -Value "Isometric.esp"
 }
@@ -101,7 +110,7 @@ foreach ($pack in "Revelation", "ClassicFonts") { Remove-Item (Join-Path $plugin
 # hand into extern. Not in git. Copied once (100 MB).
 $music = Join-Path $root "extern\classic_music\Classic Fallout Music\Music"
 $to = Join-Path $plugins "isometric_skins\ClassicMusic\Music"
-if ((Test-Path $music) -and -not (Test-Path $to)) {
+if (-not $NV -and (Test-Path $music) -and -not (Test-Path $to)) {   # (not tried in New Vegas)
     New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
     Copy-Item $music $to -Recurse
 }

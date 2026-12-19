@@ -31,14 +31,14 @@ static TESObjectREFR* g_talkTo = nullptr;	// the major character being talked to
 static const char* VoiceName(TESObjectREFR* actor)
 {
 	TESForm* base = actor->baseForm;
-	if (!base || base->typeID != kFormType_NPC) return nullptr;
+	if (!base || base->typeID != kForm_NPC) return nullptr;
 	UInt8* voice = *(UInt8**)((UInt8*)base + 0x50);
 	if (!voice || IsBadReadPtr(voice, 0x24)) return nullptr;
 	const char* name = *(const char**)(voice + 0x1C);
 	return name && !IsBadStringPtrA(name, 64) ? name : nullptr;
 }
 
-static float Trait(Tile* tile, UInt32 id) { return ((float (__thiscall*)(Tile*, UInt32))0x00BECF40)(tile, id); }
+static float Trait(Tile* tile, UInt32 id) { return ((float (__thiscall*)(Tile*, UInt32))G(0x00BECF40, 0x00A011B0))(tile, id); }
 static void SetNumber(Tile* tile, UInt32 id, float value) { CALL_MEMBER_FN(tile, SetFloatValue)(id, value, true); }
 
 // The pointer in interface units (960 high), or false.
@@ -113,7 +113,7 @@ void TalkTick()
 	// What the NPC says: the reply text (DM_SpeakerText of the dialogue menu), logged when it changes,
 	// so that tests can see a conversation move on.
 	static std::string said;
-	Tile* root = menu ? (Tile*)((Menu*)menu)->tileMenu : nullptr;
+	Tile* root = menu ? (Tile*)((Menu*)menu)->GN(tileMenu, tile) : nullptr;
 	Tile* branch = root ? root->GetChild("NOGLOW_BRANCH") : nullptr;
 	Tile* reply = branch ? branch->GetChild("DM_SpeakerText") : nullptr;
 	Tile::Value* text = reply ? reply->GetValue(kTileValue_string) : nullptr;
@@ -159,19 +159,32 @@ static bool CurrentShot(Shot* shot)
 {
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
 	if (!player) return false;
-	if (g_talkTo)
+	// The last shot of this talk: kept when the head bone is not found for a frame or two (the window showed the
+	// isometric view for a moment during a reply of Doc Mitchell's, New Vegas, 2026-12-18).
+	static TESObjectREFR* lastOf = nullptr;
+	static Shot last;
+	if (!g_talkTo) { lastOf = nullptr; return false; }
+	UInt8* head = FindBone(SceneNode(g_talkTo), "Bip01 Head");
+	const float* bone = head ? (const float*)(head + 0x8C) : nullptr;
+	float toPlayer[2] = { bone ? player->posX - bone[0] : 0, bone ? player->posY - bone[1] : 0 };
+	float length = sqrtf(toPlayer[0] * toPlayer[0] + toPlayer[1] * toPlayer[1]);
+	if (!bone || length < 1)
 	{
-		UInt8* head = FindBone(SceneNode(g_talkTo), "Bip01 Head");
-		if (!head) return false;
-		const float* bone = (const float*)(head + 0x8C);
-		float toPlayer[2] = { player->posX - bone[0], player->posY - bone[1] };
-		float length = sqrtf(toPlayer[0] * toPlayer[0] + toPlayer[1] * toPlayer[1]);
-		if (length < 1) return false;
-		*shot = { { bone[0], bone[1], bone[2] + kAimUp }, { toPlayer[0] / length, toPlayer[1] / length },
-			kDistance, kVisible, kWindowTop, kWindowBottom, 0, 40, 20000 };
+		if (lastOf != g_talkTo) return false;
+		*shot = last;
 		return true;
 	}
-	return false;
+	float from[2] = { toPlayer[0] / length, toPlayer[1] / length };
+	// A character that does not turn to the player showed the back of its head (Doc Mitchell at his desk,
+	// New Vegas, 2026-12-18): with the player more than 60 degrees off the way it faces, the camera stands in
+	// front of it instead.
+	float facing[2] = { sinf(g_talkTo->rotZ), cosf(g_talkTo->rotZ) };
+	if (facing[0] * from[0] + facing[1] * from[1] < 0.5f) { from[0] = facing[0]; from[1] = facing[1]; }
+	*shot = { { bone[0], bone[1], bone[2] + kAimUp }, { from[0], from[1] },
+		kDistance, kVisible, kWindowTop, kWindowBottom, 0, 40, 20000 };
+	last = *shot;
+	lastOf = g_talkTo;
+	return true;
 }
 
 bool TalkCamera(float pos[3], float dir[3], float right[3], float up[3])

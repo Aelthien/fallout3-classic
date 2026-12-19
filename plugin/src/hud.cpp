@@ -15,7 +15,7 @@
 // Engine: HUD menu object 0x010762B4 (its root tile at +4), Tile::GetValue 0x00BECF40 (see main.cpp).
 static Tile* HudRoot()
 {
-	UInt8* hud = *(UInt8**)0x010762B4;
+	UInt8* hud = *(UInt8**)G(0x010762B4, 0x011D96C0);
 	return hud ? *(Tile**)(hud + 4) : nullptr;
 }
 
@@ -60,22 +60,27 @@ void HudBeforeDraw()
 	Tile* root = HudRoot();
 	if (!root) return;
 	if (Tile* hint = root->GetChild("IsoFpHint"))
-		if (hint->niNode && Trait(hint, kTileValue_visible) != 0)
-			*(UInt32*)((UInt8*)hint->niNode + 0x30) &= ~1u;
+		if (hint->GN(niNode, node) && Trait(hint, kTileValue_visible) != 0)
+			*(UInt32*)((UInt8*)hint->GN(niNode, node) + 0x30) &= ~1u;
 	if (!g_iso && !hiding) return;
-	for (const char* name : { "HitPoints", "ActionPoints", "Info", "EnemyHealth", "ReticleCenter", "SneakMeter", "RadiationMeter", "XPMeter" })
+	// From DDTIcon on, New Vegas's own (damage threshold icons by the old bars, the ammo type, the condition arrows);
+	// its hardcore needs (HardcoreMode) stay, the bar has no place for them. The icons and the ammo type come back
+	// as their visible trait has them (shown only now and then); the older parts have no such trait in the file.
+	int i = 0;
+	for (const char* name : { "HitPoints", "ActionPoints", "Info", "EnemyHealth", "ReticleCenter", "SneakMeter", "RadiationMeter", "XPMeter",
+		"CNDArrows", "DDTIcon", "DDTIconAP", "DDTIconEnemy", "DDTIconEnemyAP", "AmmoTypeLabel" })
 	{
 		Tile* part = root->GetChild(name);
-		UInt8* node = part ? (UInt8*)part->niNode : nullptr;
-		if (!node) continue;
+		UInt8* node = part ? (UInt8*)part->GN(niNode, node) : nullptr;
+		if (++i, !node) continue;
 		UInt32* flags = (UInt32*)(node + 0x30);
-		*flags = g_iso ? *flags | 1 : *flags & ~1u;
+		*flags = g_iso || i > 9 && Trait(part, kTileValue_visible) == 0 ? *flags | 1 : *flags & ~1u;
 	}
 	// Opening the Pip-Boy sets the same bit on the bar's node, and the game only clears it again some
 	// seconds after the Pip-Boy has closed (logged 2026-11-18: flags 8000E -> 8000F, traits unchanged).
 	// Only while the bar is meant to be seen: hiding it (visible 0) sets the same bit.
 	Tile* bar = g_iso ? Bar() : nullptr;
-	if (bar && bar->niNode && Trait(bar, kTileValue_visible) != 0) *(UInt32*)((UInt8*)bar->niNode + 0x30) &= ~1u;
+	if (bar && bar->GN(niNode, node) && Trait(bar, kTileValue_visible) != 0) *(UInt32*)((UInt8*)bar->GN(niNode, node) + 0x30) &= ~1u;
 	hiding = g_iso;
 	// The quest pop-ups and the place name go to the bar's log (HudCornerTick), as Fallout 1 printed
 	// them there: their corners are not drawn while the mode is on.
@@ -87,10 +92,10 @@ void HudBeforeDraw()
 	for (const char* name : { "QuestReminder", "Region_Location", "Messages" })
 	{
 		Tile* corner = root->GetChild(name);
-		if (corner && corner->niNode && (g_iso || cornersHidden))
+		if (corner && corner->GN(niNode, node) && (g_iso || cornersHidden))
 		{
 			bool hide = g_iso && !(page && !strcmp(name, "Messages"));
-			UInt32* flags = (UInt32*)((UInt8*)corner->niNode + 0x30);
+			UInt32* flags = (UInt32*)((UInt8*)corner->GN(niNode, node) + 0x30);
 			*flags = hide ? *flags | 1 : *flags & ~1u;
 		}
 	}
@@ -141,7 +146,7 @@ int HudAmmo()
 	return -1;
 }
 
-static float Trait(Tile* tile, UInt32 id) { return ((float (__thiscall*)(Tile*, UInt32))0x00BECF40)(tile, id); }
+static float Trait(Tile* tile, UInt32 id) { return ((float (__thiscall*)(Tile*, UInt32))G(0x00BECF40, 0x00A011B0))(tile, id); }
 static void SetNumber(Tile* tile, UInt32 id, float value) { CALL_MEMBER_FN(tile, SetFloatValue)(id, value, true); }
 
 // Text is set only when it changes: the game lays the text out again on every set.
@@ -291,13 +296,13 @@ static void PipTabsTick()
 	for (const auto& page : kTabs)
 	{
 		Menu* menu = MenuVisible(page.page) ? (Menu*)InterfaceManager::GetMenuByType(page.page) : nullptr;
-		Tile* root = menu ? (Tile*)menu->tileMenu : nullptr;
+		Tile* root = menu ? (Tile*)menu->GN(tileMenu, tile) : nullptr;
 		Tile* glow = root ? root->GetChild("GLOW_BRANCH") : nullptr;
 		if (!glow) continue;
 		Tile* tabs = glow->GetChild("IsoPipTabs");
 		if (!tabs && g_flatPipboy && failed != glow)
 		{
-			((Tile* (__thiscall*)(Tile*, const char*))0x00BF37B0)(glow, "Data\\Menus\\isometric\\pip_tabs.xml");
+			((Tile* (__thiscall*)(Tile*, const char*))G(0x00BF37B0, 0x00A01B00))(glow, "Data\\Menus\\isometric\\pip_tabs.xml");
 			tabs = glow->GetChild("IsoPipTabs");
 			if (!tabs) failed = glow;
 			Log("pip-boy: page buttons %s", tabs ? "read in" : "not read: Data\\Menus\\isometric\\pip_tabs.xml missing?");
@@ -509,12 +514,12 @@ static void FloatTick(Tile* root, bool show)
 	// The game's setting "bGeneralSubtitles:GamePlay": its value byte, found through the name string as
 	// the Pip-Boy one was (object 0x01075A24, set up at 0x00CE6710). The player's own choice is put back
 	// when the mode goes off.
-	UInt8* subtitles = (UInt8*)0x01075A28;
+	UInt8* subtitles = (UInt8*)G(0x01075A28, 0x011D892C);
 	static const UInt8 own = *subtitles;
 	*subtitles = on ? 1 : own;
 	// And "bDialogueSubtitles:GamePlay" (object 0x01075A30, set up at 0x00CE66F0): in a conversation
 	// without a talking head the game's dialogue screen shows what the other one says only with it on.
-	UInt8* dialogue = (UInt8*)0x01075A34;
+	UInt8* dialogue = (UInt8*)G(0x01075A34, 0x011D8938);
 	static const UInt8 ownDialogue = *dialogue;
 	*dialogue = g_iso ? 1 : ownDialogue;
 	if (on && !asked)
@@ -638,6 +643,11 @@ void HudTick(const std::string& status)
 {
 	if (g_pending)
 	{
+#ifdef GAME_NV
+		// New Vegas's Data page opens on the tab used last, Fallout 3's F3 on the map: the world map tab is set
+		// first (InterfaceManager::SetMapPageNumber 0x0070B870; tabs 0 local map, 1 world map, ... 4 radio).
+		if (!strcmp(g_pending, "TapKey 61")) ((void (__thiscall*)(void*, char))0x0070B870)(InterfaceManager::GetSingleton(), 1);
+#endif
 		RunConsoleLine(g_pending);
 		g_pending = nullptr;
 	}
@@ -708,7 +718,7 @@ void HudTick(const std::string& status)
 	// live line, and a log line for experience gained. Actor values: 24 experience, 54 rads.
 	// Nothing is logged across a load (interface manager +0xC is 4 while loading).
 	TESObjectREFR* player = PlayerCharacter::GetSingleton();
-	UInt8* manager = *(UInt8**)0x01075B24;
+	UInt8* manager = *(UInt8**)G(0x01075B24, 0x011D8A80);
 	static float lastXP = -1;
 	if (!player || !manager || *(int*)(manager + 0xC) == 4) lastXP = -1;
 	else
@@ -758,6 +768,6 @@ static void DumpTile(Tile* tile, int depth)
 
 void HudDumpTree()
 {
-	UInt8* hud = *(UInt8**)0x010762B4;
+	UInt8* hud = *(UInt8**)G(0x010762B4, 0x011D96C0);
 	if (Tile* root = hud ? *(Tile**)(hud + 4) : nullptr) DumpTile(root, 0);
 }

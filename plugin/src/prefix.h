@@ -5,3 +5,4 @@
 #include <vector>
 #include <map>
 #include "fose_common/fose_prefix.h"
+#include "game.h"

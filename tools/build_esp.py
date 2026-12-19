@@ -1,5 +1,9 @@
 """Builds Isometric.esp: the mod's own records, which a dll cannot create.
-usage: python build_esp.py [game folder]        (writes esp_build/Isometric.esp)
+usage: python build_esp.py [--nv] [game folder]
+A game folder with Data/FalloutNV.esm (New Vegas, or Tale of Two Wastelands, which runs on it) gets
+esp_build_nv/Isometric.esp, mastered on FalloutNV.esm with New Vegas's header version 1.34; any other gets
+esp_build/Isometric.esp on Fallout3.esm (0.94). --nv only picks New Vegas's Steam folder as the default.
+Both hold the same records at the same form ids, so the plugin finds them unchanged in either game.
 
 Content so far: four effect shaders (EFSH) that draw a coloured glow along the edges of a character
 or a thing, used by plugin/src/outline.cpp. Form ids are fixed: 0x800 player (cyan), 0x801 friendly
@@ -17,6 +21,9 @@ record's DATA, the same layout as in Oblivion for the first 96 bytes:
   56  edge colour      red, green, blue, 0
   60  edge fade in, full-alpha time, fade out (seconds); 72 persistent alpha ratio (1 = stays on)
   84  fill full-alpha ratio 0;  88 edge full-alpha ratio 1
+FalloutNV.esm still carries MQ11ff1 and PipBackgroundFX from Fallout 3, byte for byte (same form ids and form
+versions), and the EFSH and IMAD layouts are the same in both games (xEdit's definitions differ only by New
+Vegas's optional intro/outro sound subrecords, which these records don't have), so New Vegas clones the same two.
 """
 import os, struct, sys
 
@@ -24,7 +31,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from esm_efsh import records, subrecords
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GAME = sys.argv[1] if len(sys.argv) > 1 else r"C:\Program Files (x86)\Steam\steamapps\common\Fallout 3 goty"
+STEAM = r"C:\Program Files (x86)\Steam\steamapps\common"
+GAME = next((a for a in sys.argv[1:] if a != "--nv"), STEAM + (r"\Fallout New Vegas" if "--nv" in sys.argv else r"\Fallout 3 goty"))
+NV = os.path.exists(os.path.join(GAME, "Data", "FalloutNV.esm"))
+MASTER, HEDR_VERSION, OUT_DIR = ("FalloutNV.esm", 1.34, "esp_build_nv") if NV else ("Fallout3.esm", 0.94, "esp_build")
 # name, colour, edge fall-off (lower = wider band), strength, pulse amplitude
 SHADERS = [("IsoEdgePlayer", (70, 210, 255), 0.7, 1.0, 0.0), ("IsoEdgeFriend", (60, 255, 90), 1.0, 1.0, 0.0),
            ("IsoEdgeHostile", (255, 50, 40), 1.0, 1.0, 0.0),
@@ -58,19 +68,19 @@ def record(kind, form_id, body, version=b"\x0f\x00\x00\x00"):
     return kind + struct.pack("<III", len(body), 0, form_id) + b"\0\0\0\0" + version + body
 
 def template():
-    for _, rec, data in records(os.path.join(GAME, "Data", "Fallout3.esm"), b"EFSH"):
+    for _, rec, data in records(os.path.join(GAME, "Data", MASTER), b"EFSH"):
         subs = dict(subrecords(data))
         if subs.get(b"EDID", b"").rstrip(b"\0") == b"MQ11ff1":
             return bytearray(subs[b"DATA"]), rec[20:24]
-    sys.exit("MQ11ff1 not found in Fallout3.esm")
+    sys.exit(f"MQ11ff1 not found in {MASTER}")
 
 def imad_template():
-    for _, rec, data in records(os.path.join(GAME, "Data", "Fallout3.esm"), b"IMAD"):
+    for _, rec, data in records(os.path.join(GAME, "Data", MASTER), b"IMAD"):
         subs = list(subrecords(data))
         edid = next((v.rstrip(b"\0") for k, v in subs if k == b"EDID"), b"")
         if edid == b"PipBackgroundFX":
             return subs, rec[20:24]
-    sys.exit("PipBackgroundFX not found in Fallout3.esm")
+    sys.exit(f"PipBackgroundFX not found in {MASTER}")
 
 def build_look_imad(form_id):
     subs, version = imad_template()
@@ -87,8 +97,8 @@ def build_look_imad(form_id):
         body += sub(k, v)
     return record(b"IMAD", form_id, body, version)
 
-# "The mod isn't running" warning. With FOSE missing (the game started without fose_loader.exe) or
-# isometric.dll not loading, the ESP is all that runs, so it tells the player. IsoPluginRunning (GLOB 0x808)
+# "The mod isn't running" warning. With FOSE missing (the game started without fose_loader.exe; xNVSE on
+# New Vegas) or isometric.dll not loading, the ESP is all that runs, so it tells the player. IsoPluginRunning (GLOB 0x808)
 # is set to 1 every frame by the dll; a start-game-enabled quest (QUST 0x80B, script SCPT 0x80A) clears it
 # every 8 seconds and shows IsoNotRunningMsg (MESG 0x809) when the dll has not set it again since.
 # The script is compiled here by hand (no GECK): the bytecode layout is the one in Fallout3.esm's own
@@ -114,8 +124,14 @@ begin GameMode
 	endif
 end
 """
-NOT_RUNNING_TITLE = "Fallout 3 Classic is not running"
-NOT_RUNNING_TEXT = ("Fallout 3 Classic is installed, but its plugin (isometric.dll) is not running, so "
+MOD_NAME = "Fallout New Vegas Classic" if NV else "Fallout 3 Classic"
+NOT_RUNNING_TITLE = f"{MOD_NAME} is not running"
+# New Vegas: the dll is plugin/CMakeLists.txt's isometric_nv target, loaded by xNVSE, which logs to nvse.log
+NOT_RUNNING_TEXT = (f"{MOD_NAME} is installed, but its plugin (isometric_nv.dll) is not running, so "
+                    "the mod does nothing.\n\nStart the game with xNVSE (nvse_loader.exe in the game folder; "
+                    "the game's exe must be version 1.4.0.525). If you already do, open nvse.log in the game folder: "
+                    "it should say that isometric_nv.dll loaded correctly.") if NV else (
+                    "Fallout 3 Classic is installed, but its plugin (isometric.dll) is not running, so "
                     "the mod does nothing.\n\nStart the game with fose_loader.exe in the game folder (FOSE 1.3 beta 2; "
                     "the game's exe must be version 1.7.0.3). If you already do, open fose.log in the game folder: "
                     "it should say that isometric.dll loaded correctly.")
@@ -200,9 +216,9 @@ def build():
     groups = [(b"GLOB", check[b"GLOB"]), (b"SCPT", check[b"SCPT"]), (b"QUST", check[b"QUST"]),
               (b"EFSH", shaders), (b"IMAD", imad), (b"MESG", check[b"MESG"])]
     num_records = len(SHADERS) + 1 + len(check)
-    header = (sub(b"HEDR", struct.pack("<fII", 0.94, num_records + len(groups), 0x800 + num_records))
-              + sub(b"CNAM", b"isometric\0") + sub(b"MAST", b"Fallout3.esm\0") + sub(b"DATA", bytes(8)))
-    out = os.path.join(ROOT, "esp_build", "Isometric.esp")
+    header = (sub(b"HEDR", struct.pack("<fII", HEDR_VERSION, num_records + len(groups), 0x800 + num_records))
+              + sub(b"CNAM", b"isometric\0") + sub(b"MAST", MASTER.encode() + b"\0") + sub(b"DATA", bytes(8)))
+    out = os.path.join(ROOT, OUT_DIR, "Isometric.esp")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "wb") as f:
         f.write(record(b"TES4", 0, header) + b"".join(grup(label, recs) for label, recs in groups))
@@ -223,6 +239,26 @@ def build():
     assert scda.endswith(b"\x19\x00\x00\x00\x11\x00\x00\x00")
     quest = dict(subrecords(next(records(out, b"QUST"))[2]))
     assert struct.unpack("<I", quest[b"SCRI"])[0] == 0x0100080A and quest[b"DATA"][0] & 1
+    # The game takes the master list and header version from TES4, and the plugin looks for each record by its
+    # local id under the esp's load index, which is 01 here because the esp has exactly one master.
+    with open(out, "rb") as f:
+        head = f.read(24)
+        tes4 = list(subrecords(f.read(struct.unpack("<I", head[4:8])[0])))
+    masters = [v.rstrip(b"\0").decode() for k, v in tes4 if k == b"MAST"]
+    hedr = struct.unpack("<f", dict(tes4)[b"HEDR"][:4])[0]
+    assert masters == [MASTER] and abs(hedr - HEDR_VERSION) < 1e-6, (masters, hedr)
+    print(f"{out}: masters {masters}, header version {hedr:.2f}")
+    found = {}
+    for label, _ in groups:
+        for form, _, data in records(out, label):
+            subs = dict(subrecords(data))
+            found[form] = label
+            edid = subs[b"EDID"].rstrip(b"\0").decode()
+            print(f"  {label.decode()} {form:08X} {edid:18s} {len(data):5d} bytes  "
+                  + " ".join(f"{k.decode()} {len(subs[k])}" for k in (b"DATA", b"DNAM", b"SCDA", b"FLTV") if k in subs))
+    want = {0x01000800 + i: b"EFSH" for i in range(len(SHADERS))}
+    want.update({0x01000807: b"IMAD", 0x01000808: b"GLOB", 0x01000809: b"MESG", 0x0100080A: b"SCPT", 0x0100080B: b"QUST"})
+    assert found == want, found
     print(f"Isometric.esp built: {len(SHADERS)} effect shaders + IsoLookIMAD (sat {sat:.2f}) + not-running check ({len(scda)} bytes of script)")
 
 if __name__ == "__main__":

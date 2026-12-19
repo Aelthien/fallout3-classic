@@ -1,7 +1,9 @@
 # Building Fallout 3 Classic
 
 This is the source of `isometric.dll`, the FOSE plugin in Fallout 3 Classic (Nexus Mods, Fallout 3,
-mod 27873). The tag `v0.1.6` is the exact source of the 0.1.6 release.
+mod 27873), and of `isometric_nv.dll`, the xNVSE plugin in Fallout New Vegas Classic (the same mod for New Vegas
+and Tale of Two Wastelands). Each tag is the exact source of a release: `v0.1.6` and `v0.1.6.1` of Fallout 3
+Classic, `v0.1.6.1-nv` of Fallout New Vegas Classic.
 
 ## The plugin (isometric.dll)
 
@@ -23,6 +25,24 @@ with Visual Studio 2026, MSVC 14.51) and CMake 3.20 or later.
 
 Built this way from `v0.1.6`, the DLL is the released one's size (577,536 bytes) and differs from it
 only in 57 bytes of build timestamps and debug information.
+
+## The New Vegas plugin (isometric_nv.dll)
+
+The same sources, built against xNVSE instead of FOSE.
+
+1. Get xNVSE's source, version 6.4.9 (https://github.com/xNVSE/NVSE, tag `6.4.9`). Copy it to `extern/xnvse`,
+   so that `extern/xnvse/nvse/nvse/GameAPI.cpp` exists. Like FOSE's, it is not ours to publish.
+2. The same two `cmake` commands build both plugins once it is there; the New Vegas one is
+   `plugin/build/Release/isometric_nv.dll`. Without `extern/xnvse` only `isometric.dll` is built.
+
+`plugin/nv/shim` maps FOSE's header names to xNVSE's, so the sources compile unchanged; `G(fo3, nv)` in
+`plugin/src/game.h` gives each engine address for the game being built (`GAME_NV`), and `plugin/src/forms.h`
+names the form ids. Its esp and HUD: `python tools/build_esp.py "<New Vegas folder>"` writes
+`esp_build_nv/Isometric.esp` from `FalloutNV.esm`; extract New Vegas's menus into `extern/menus_vanilla_nv`
+with `tools/bsa_extract.py`, then `python tools/build_menus.py nv` writes `menus_build_nv/`.
+`tools/deploy.ps1 -NV` and `tools/package.ps1 -NV` build, install and pack it (`tools/nv_text.ps1` renames the
+ini files for it). xNVSE loads it into FalloutNV.exe 1.4.0.525; it does what the Fallout 3 plugin does, at
+New Vegas's addresses, with its settings in `Data\NVSE\Plugins\isometric.ini`.
 
 ## The rest of the release archive
 
@@ -48,5 +68,6 @@ when the setting is turned off; it only ever removes the copies it listed in its
 ## Credits
 
 Engine addresses and class layouts came from Fallout3-FLOW (MIT), ButcherPeteFOSE and
-f3_decomp by momusdigital (CC0), and were checked against the game. Written with an AI coding
+f3_decomp by momusdigital (CC0), and for New Vegas from fnv_decomp by momusdigital (CC0), xNVSE and
+JIP LN NVSE, and were checked against the games. Written with an AI coding
 assistant (Claude).

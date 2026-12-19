@@ -2,6 +2,8 @@
 extern/
 plugin/build/
 esp_build/
+esp_build_nv/
+menus_build_nv/
 menus_build/
 menus_build_classic/
 dist/

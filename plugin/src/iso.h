@@ -1,6 +1,7 @@
 // What main.cpp shares with combat.cpp.
 #pragma once
 #include "fose/GameObjects.h"
+#include "forms.h"
 #include <string>
 #include <vector>
 

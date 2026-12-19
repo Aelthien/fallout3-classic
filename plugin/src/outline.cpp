@@ -25,7 +25,7 @@ static bool FindShaders()
 		for (UInt32 i = 0; i < kEdges && all; ++i)
 		{
 			TESForm* form = LookupFormByID((index << 24) | (0x800 + i));
-			all = form && form->typeID == kFormType_EffectShader;
+			all = form && form->typeID == kForm_EffectShader;
 		}
 		if (!all) continue;
 		for (UInt32 i = 0; i < kEdges; ++i) g_shader[i] = (index << 24) | (0x800 + i);
@@ -54,7 +54,7 @@ static void Wear(TESObjectREFR* ref, int edge)
 TESObjectREFR* CombatTargetOf(TESObjectREFR* actor)
 {
 	typedef TESObjectREFR* (__thiscall* GetCombatTarget)(TESObjectREFR*);
-	return (*(GetCombatTarget**)actor)[0x420 / 4](actor);
+	return (*(GetCombatTarget**)actor)[G(0x420, 0x42C) / 4](actor);
 }
 bool Hostile(TESObjectREFR* actor, TESObjectREFR* player)
 {
@@ -74,13 +74,13 @@ static void StripStoppedNow()
 	struct Node { UInt8* item; Node* next; };
 	typedef void* (__thiscall* RTTIFn)(void*);
 	typedef void (__thiscall* CleanFn)(void*);
-	for (Node* n = (Node*)(0x0107C0A0 + 0x60); n; n = n->next)
+	for (Node* n = (Node*)(G(0x0107C0A0, 0x011E0E80) + 0x60); n; n = n->next)
 	{
 		UInt8* e = n->item;
 		if (!e) continue;
 		bool shaderEffect = false;
 		for (UInt8* rtti = (UInt8*)((RTTIFn)(*(void***)e)[2])(e); rtti && !shaderEffect; rtti = *(UInt8**)(rtti + 4))
-			shaderEffect = rtti == (UInt8*)0x010787C4;
+			shaderEffect = rtti == (UInt8*)G(0x010787C4, 0x011DC804);
 		TESForm* shader = shaderEffect ? *(TESForm**)(e + 0x30) : nullptr;
 		if (!shader || !e[0x24] || !*(void**)(e + 0x1C)) continue;	// not a glow, not stopped, or already clean
 		if (std::find(g_shader, g_shader + kEdges, shader->refID) == g_shader + kEdges) continue;	// not ours
@@ -98,13 +98,13 @@ static std::set<std::pair<void*, UInt32>> Running()
 	struct Node { UInt8* item; Node* next; };
 	typedef void* (__thiscall* RTTIFn)(void*);
 	int guard = 0;
-	for (Node* n = (Node*)(0x0107C0A0 + 0x60); n && guard < 2000 && !IsBadReadPtr(n, 8); n = n->next, ++guard)
+	for (Node* n = (Node*)(G(0x0107C0A0, 0x011E0E80) + 0x60); n && guard < 2000 && !IsBadReadPtr(n, 8); n = n->next, ++guard)
 	{
 		UInt8* e = n->item;
 		if (!e || IsBadReadPtr(e, 0x34)) continue;
 		bool shaderEffect = false;
 		for (UInt8* rtti = (UInt8*)((RTTIFn)(*(void***)e)[2])(e); rtti && !shaderEffect; rtti = *(UInt8**)(rtti + 4))
-			shaderEffect = rtti == (UInt8*)0x010787C4;
+			shaderEffect = rtti == (UInt8*)G(0x010787C4, 0x011DC804);
 		TESForm* shader = shaderEffect ? *(TESForm**)(e + 0x30) : nullptr;
 		if (shader && !e[0x24] && *(void**)(e + 0x1C)) running.insert({ *(void**)(e + 0x1C), shader->refID });
 	}
@@ -118,13 +118,13 @@ void OutlineDump()
 	typedef void* (__thiscall* RTTIFn)(void*);
 	Log("  glow: player %p", PlayerCharacter::GetSingleton());
 	int guard = 0;
-	for (Node* n = (Node*)(0x0107C0A0 + 0x60); n && guard < 2000 && !IsBadReadPtr(n, 8); n = n->next, ++guard)
+	for (Node* n = (Node*)(G(0x0107C0A0, 0x011E0E80) + 0x60); n && guard < 2000 && !IsBadReadPtr(n, 8); n = n->next, ++guard)
 	{
 		UInt8* e = n->item;
 		if (!e || IsBadReadPtr(e, 0x40)) continue;
 		bool shaderEffect = false;
 		for (UInt8* rtti = (UInt8*)((RTTIFn)(*(void***)e)[2])(e); rtti && !shaderEffect; rtti = *(UInt8**)(rtti + 4))
-			shaderEffect = rtti == (UInt8*)0x010787C4;
+			shaderEffect = rtti == (UInt8*)G(0x010787C4, 0x011DC804);
 		if (!shaderEffect) continue;
 		TESForm* shader = *(TESForm**)(e + 0x30);
 		Log("  glow: effect %p vtable %08lX: +0x14 %.2f +0x18 %.2f target %p stopped %d +0x28 %08lX +0x2C %08lX shader %08lX", e, *(UInt32*)e, *(float*)(e + 0x14), *(float*)(e + 0x18),
@@ -164,7 +164,7 @@ void OutlineTick()
 	}
 	std::map<UInt32, std::pair<TESObjectREFR*, int>> wanted;
 	bool closeUp = MenuVisible(kMenuType_Dialog) || MenuVisible(kMenuType_Inventory) || MenuVisible(kMenuType_RaceSex);	// the face editor too (Pinkerton's surgery)
-	auto isActor = [](TESObjectREFR* r) { return r->baseForm->typeID == kFormType_NPC || r->baseForm->typeID == kFormType_Creature; };
+	auto isActor = [](TESObjectREFR* r) { return r->baseForm->typeID == kForm_NPC || r->baseForm->typeID == kForm_Creature; };
 	if (g_iso && !closeUp && !inCombat && !altHeld && hovered && hovered->baseForm)	// exploring: only what is under the pointer
 		wanted[hovered->refID] = { hovered, !isActor(hovered) || Condition("GetDead", hovered) != 0 ? kUseHover
 			: Hostile(hovered, player) ? kHostileHover : kFriendHover };

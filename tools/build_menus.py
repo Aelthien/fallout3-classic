@@ -1,20 +1,31 @@
 """Builds the mod's HUD additions from the game's own HUD file, by a list of edits.
-usage: python build_menus.py            (reads extern/menus_vanilla, writes menus_build/)
+usage: python build_menus.py            (Fallout 3: reads extern/menus_vanilla, writes menus_build/)
+       python build_menus.py nv         (New Vegas: reads extern/menus_vanilla_nv, writes menus_build_nv/)
 The game's XML is extracted once with:
-  python tools/bsa_extract.py "<game>/Data/Fallout - Misc.bsa" extern/menus_vanilla "menus\\"
+  python tools/bsa_extract.py "<Fallout 3>/Data/Fallout - Misc.bsa" extern/menus_vanilla "menus\\"
+  python tools/bsa_extract.py "<Fallout New Vegas>/Data/Fallout - Misc.bsa" extern/menus_vanilla_nv "menus\\"
 Only the edits live in git; the game's files and the built ones do not.
-An edit that no longer finds its text stops the build, so a wrong edit cannot slip through.
+An edit that no longer finds its text stops the build, so a wrong edit cannot slip through, and so does a
+tile the plugin looks for by name that the built files (or the game's own) lack (NEEDS, below).
 
-The game keeps its own menus: every one is Fallout 3's. The HUD becomes a bottom bar laid out like
+The game keeps its own menus: every one is the game's own. The HUD becomes a bottom bar laid out like
 Fallout 1's and drawn in the HUD's own style (its green, its font), which takes over what the game's
 HUD parts showed, plus the aimed-shot panel and the words spoken in passing over heads. (The rings round the player
 are drawn on the floor by the plugin itself.)
 """
 import os, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))	# python -I leaves this folder off the path: head_sides.py is here
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "extern", "menus_vanilla", "menus")
-OUT = os.path.join(ROOT, "menus_build", "menus")
+# New Vegas's HUD file is Fallout 3's with its own parts (hardcore needs, DT icons, ammo type, weapon
+# condition arrows) added after the crippled-limb indicator, so the same edits find their text in both.
+# Each game has its own copy of the game's files and its own output; the add-on's pictures are the same.
+GAME = sys.argv[1] if len(sys.argv) > 1 else "fo3"
+if GAME not in ("fo3", "nv"):
+    sys.exit(__doc__)
+BUILT = {"fo3": "menus_build", "nv": "menus_build_nv"}[GAME]
+SRC = os.path.join(ROOT, "extern", {"fo3": "menus_vanilla", "nv": "menus_vanilla_nv"}[GAME], "menus")
+OUT = os.path.join(ROOT, BUILT, "menus")
 
 # The bottom bar, laid out like Fallout 1's and drawn like Fallout 3's HUD (its green, its font, a dark
 # see-through strip), at the bottom middle; the game's own HUD parts are not drawn while the mode is on.
@@ -455,6 +466,62 @@ EDITS = {
                                 + '\n  <rect name="Messages">')],
 }
 
+# What the plugin finds by name, as menu/tile/child paths: Tile::GetChild looks one level down only, so
+# the parents count too. "*/" marks main.cpp's FindTile, which looks deeper. The mod's blocks are looked
+# for in the built files, the game's own parts that the plugin hides, reads or moves in the game's files.
+_BTNS = ("IsoBtnInv", "IsoBtnCha", "IsoBtnMap", "IsoBtnFirst", "IsoBtnEnd")
+_BAR = ["IsoBarLine0", "IsoBarLine1", "IsoBarLine2", "IsoBarStatus", "IsoBarStats", "IsoBarWeapon", "IsoBarFlags"] \
+    + [f"IsoBarAP/IsoAP{i}" for i in range(12)] + [f"{b}/over" for b in _BTNS]
+_AIM = ["IsoAimTitle"] + [f"IsoAimRow{i}/{c}" for i in range(6) for c in ("part", "hit", "over")]
+NEEDS = {
+    (True, "main/hud_main_menu.xml"): [f"HUDMainMenu/{b}/{c}" for b in ("IsoBar", "IsoBarClassic") for c in _BAR]
+        + [f"HUDMainMenu/{a}/{c}" for a in ("IsoAim", "IsoAimClassic") for c in _AIM]
+        + [f"HUDMainMenu/IsoQuest/{c}" for c in ("title", "goal", "far", "back")]
+        + [f"HUDMainMenu/{n}" for n in ["IsoFpHint", "IsoHeadClassic"] + [f"IsoFloat{s}{i}" for s in ("", "Shadow") for i in range(4)]
+           + ["HitPoints", "ActionPoints", "Info", "EnemyHealth", "ReticleCenter", "SneakMeter", "RadiationMeter", "XPMeter",
+              "QuestReminder", "Region_Location", "Messages", "Subtitles"]],
+    (True, "isometric/pip_tabs.xml"): [f"IsoPipTabs/{t}/box/{s}" for t in ("IsoTabStats", "IsoTabItems", "IsoTabData")
+                                       for s in ("top", "bottom", "left", "right")],
+    (False, "main/inventory_menu.xml"): ["InventoryMenu/GLOW_BRANCH", "*/IM_Background", "*/IM_DropButton"],
+    (False, "main/stats_menu.xml"): ["StatsMenu/GLOW_BRANCH", "*/background_layout"],
+    (False, "main/map_menu.xml"): ["MapMenu/GLOW_BRANCH", "*/MM_Background", "*/MM_WorldMap_ParentImage"],
+    (False, "dialog/dialog_menu.xml"): [f"DialogMenu/NOGLOW_BRANCH/{n}" for n in ("DM_TopicList", "DM_SpeakerText", "DM_TextBackground")],
+}
+
+def _tiles(path):
+    """Every tile's path in a menu file (menu/tile/child). Read by pattern, not as XML: the game's files are
+    not always well-formed (New Vegas's HUD has "<systemcolor</systemcolor>" and "--->" comments)."""
+    import re
+    with open(path, encoding="cp1252") as f:
+        text = re.sub(r"<!--.*?-->", "", f.read(), flags=re.S)
+    paths, stack = set(), []
+    for close, name in re.findall(r'<(/?)(?:menu|rect|image|text|nif|hotrect|radial|template|window)\b(?:[^>]*?name="([^"]*)")?[^>]*>', text):
+        if close:
+            stack.pop()
+        else:
+            stack.append(name)
+            paths.add("/".join(stack))
+    assert not stack, f"{path}: tiles left open: {stack}"
+    return paths
+
+def check(classic):
+    """Stops the build when a tile in NEEDS or a picture the built files name is missing."""
+    missing = []
+    for (built, name), needs in NEEDS.items():
+        paths = _tiles(os.path.join(OUT if built else SRC, name))
+        missing += [f"{name}: {n}" for n in needs if n not in paths and not (n.startswith("*/") and any(p.endswith(n[1:]) for p in paths))]
+    import re
+    textures = os.path.join(ROOT, BUILT, "textures", "interface", "isometric")
+    files = {os.path.join(textures, n) for n in ("arrow.cur", "target.cur")}	# main.cpp's pointers
+    for name in ("main/hud_main_menu.xml", "isometric/pip_tabs.xml"):
+        with open(os.path.join(OUT, name), encoding="cp1252") as f:
+            for picture in re.findall(r"Interface\\Isometric\\([\w\\]+\.dds)", f.read(), re.I):	# the add-on's are in their own folder
+                files.add(os.path.join(os.path.dirname(classic) if picture.lower().startswith("classic\\") else textures, picture))
+    missing += [f for f in sorted(files) if not os.path.exists(f)]
+    if missing:
+        sys.exit("missing:\n  " + "\n  ".join(missing))
+    print(f"checked {sum(map(len, NEEDS.values()))} tile(s) the plugin finds by name and {len(files)} picture(s)")
+
 def _dds(img):
     """An uncompressed 32-bit DDS file of a PIL RGBA image (header 128 bytes, then BGRA rows, top first)."""
     import struct
@@ -508,7 +575,7 @@ def build():
     import shutil
     # The menus of earlier builds (the classic interface replaced eight of the game's) are cleared, so
     # deploying puts back only what is built now.
-    shutil.rmtree(os.path.join(ROOT, "menus_build"), ignore_errors=True)
+    shutil.rmtree(os.path.join(ROOT, BUILT), ignore_errors=True)
     for name, edits in EDITS.items():
         with open(os.path.join(SRC, name), encoding="cp1252", newline="") as f:
             text = f.read()
@@ -523,12 +590,12 @@ def build():
     from PIL import Image
     textures = {"black": Image.new("RGBA", (8, 8), (0, 0, 0, 255)), "white": Image.new("RGBA", (8, 8), (255, 255, 255, 255))}
     for name, img in textures.items():
-        target = os.path.join(ROOT, "menus_build", "textures", "interface", "isometric", name + ".dds")
+        target = os.path.join(ROOT, BUILT, "textures", "interface", "isometric", name + ".dds")
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "wb") as f:
             f.write(_dds(img))
     for name, (img, hotspot) in {"arrow": _cursor_arrow(), "target": _cursor_target()}.items():
-        with open(os.path.join(ROOT, "menus_build", "textures", "interface", "isometric", name + ".cur"), "wb") as f:
+        with open(os.path.join(ROOT, BUILT, "textures", "interface", "isometric", name + ".cur"), "wb") as f:
             f.write(_cur(img, hotspot))
     target = os.path.join(OUT, "isometric", "pip_tabs.xml")	# a new file, not an edit of the game's
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -546,6 +613,7 @@ def build():
             with open(os.path.join(classic, name + ".dds"), "wb") as f:
                 f.write(_dds(img))
         print(f"Fallout 1-style add-on pictures drawn in {classic}")
+    check(classic)
 
 if __name__ == "__main__":
     build()

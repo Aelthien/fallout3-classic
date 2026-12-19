@@ -21,11 +21,11 @@
 bool RayCast(TESObjectCELL* cell, const float from[3], const float to[3], RayHit* hit)
 {
 	__declspec(align(16)) UInt8 record[0xB0];
-	((void (__thiscall*)(UInt8*))0x00468F40)(record);
-	((void (__thiscall*)(UInt8*, const float*))0x00469050)(record, from);
-	((void (__thiscall*)(UInt8*, const float*))0x00469BD0)(record, to);
+	((void (__thiscall*)(UInt8*))G(0x00468F40, 0x004A3C20))(record);
+	((void (__thiscall*)(UInt8*, const float*))G(0x00469050, 0x004A3DA0))(record, from);
+	((void (__thiscall*)(UInt8*, const float*))G(0x00469BD0, 0x004A3EB0))(record, to);
 	*(UInt32*)(record + 0x24) = 35;	// layer CAMERAPICK: what the game's own third-person camera collides with
-	void* world = cell ? ((void* (__thiscall*)(TESObjectCELL*))0x004371B0)(cell) : nullptr;
+	void* world = cell ? ((void* (__thiscall*)(TESObjectCELL*))G(0x004371B0, 0x004543C0))(cell) : nullptr;
 	if (!world) return false;
 	if (!((bool (__thiscall*)(void*, UInt8*))(*(void***)world)[50])(world, record)) return false;
 	UInt8* body = *(UInt8**)(record + 0x80);
@@ -33,8 +33,8 @@ bool RayCast(TESObjectCELL* cell, const float from[3], const float to[3], RayHit
 	float fraction = *(float*)(record + 0x40);
 	for (int i = 0; i < 3; ++i) hit->pos[i] = from[i] + (to[i] - from[i]) * fraction;
 	hit->layer = *(UInt32*)(body + 0x1C) & 0x7F;
-	void* node = ((void* (__cdecl*)(UInt8*))0x004780D0)(body);
-	hit->ref = node ? ((TESObjectREFR* (__cdecl*)(void*))0x004E7B90)(node) : nullptr;
+	void* node = ((void* (__cdecl*)(UInt8*))G(0x004780D0, 0x00C7FA90))(body);
+	hit->ref = node ? ((TESObjectREFR* (__cdecl*)(void*))G(0x004E7B90, 0x0056F930))(node) : nullptr;
 	return true;
 }
 
@@ -112,7 +112,7 @@ static bool EffectMesh(TESObjectREFR* ref)	// its mesh is in the Effects folder,
 static bool EffectType(TESObjectREFR* ref)
 {
 	UInt8 type = ref->baseForm ? ref->baseForm->typeID : 0;
-	return (type == kFormType_MoveableStatic || type == kFormType_Light) && EffectMesh(ref);
+	return (type == kForm_MoveableStatic || type == kForm_Light) && EffectMesh(ref);
 }
 static bool Effect(TESObjectREFR* ref, UInt8* node)
 {
@@ -134,11 +134,11 @@ static void SetFade(UInt32 refID, float fade)
 	// The two floats are the fade node's own record; what is drawn reads the alpha in each shape's shader
 	// property, which the engine sets from them with 0x00AEEEC0 (node, alpha) only when its own fade moves.
 	// Without this call a ghost showed on some objects and not on others (2026-11-24).
-	((void (__cdecl*)(UInt8*, float))0x00AEEEC0)(node, fade);
+	((void (__cdecl*)(UInt8*, float))G(0x00AEEEC0, 0x00B6BB30))(node, fade);
 	// Trees ignore the fade (the SpeedTree drawing does not read it): they are left out of the
 	// drawing instead (node flags +0x30, bit 0), from the moment they start to fade until fully back.
 	TESObjectREFR* ref = (TESObjectREFR*)form;
-	if (ref->baseForm && (ref->baseForm->typeID == kFormType_Tree || Effect(ref, node)))	// effects (fog, beams) do not fade either
+	if (ref->baseForm && (ref->baseForm->typeID == kForm_Tree || Effect(ref, node)))	// effects (fog, beams) do not fade either
 	{
 		UInt32* flags = (UInt32*)(node + 0x30);
 		*flags = fade < 1.0f ? *flags | 1 : *flags & ~1u;
@@ -193,7 +193,7 @@ void OccludersUpdate(TESObjectREFR* player, const float toCamera[3], bool enable
 				if (!RayCast(cell, from, end, &hit) || hit.layer == 13 || hit.layer == 17 || !hit.ref) break;	// 13 terrain, 17 ground
 				UInt8 type = hit.ref->baseForm ? hit.ref->baseForm->typeID : 0;
 				// Not characters, and not loose items (PickRadius 65): too small to hide anyone.
-				if (hit.ref != player && hit.ref != standingOn && Lasting(hit.ref) && type != kFormType_NPC && type != kFormType_Creature && PickRadius(type) != 65)
+				if (hit.ref != player && hit.ref != standingOn && Lasting(hit.ref) && type != kForm_NPC && type != kForm_Creature && PickRadius(type) != 65)
 				{
 					auto found = g_hidden.insert({ hit.ref->refID, Occluder{ now, 1.0f } });
 					found.first->second.lastInTheWay = now;
@@ -228,7 +228,7 @@ void OccludersUpdate(TESObjectREFR* player, const float toCamera[3], bool enable
 				UInt8* node = h.ref ? SceneNode(h.ref) : nullptr;
 				float* bound = node ? *(float**)(node + 0x20) : nullptr;
 				if (g_occludersDebug) Log("  fadedbg: at %.0f ref %08X type %02X radius %.0f", h.distance, h.ref ? h.ref->refID : 0, type, bound ? bound[3] : 0.0f);
-				if (!Lasting(h.ref) || h.ref == player || type == kFormType_NPC || type == kFormType_Creature || PickRadius(type) == 65 || EffectMesh(h.ref)) continue;
+				if (!Lasting(h.ref) || h.ref == player || type == kForm_NPC || type == kForm_Creature || PickRadius(type) == 65 || EffectMesh(h.ref)) continue;
 				if (!bound || bound[3] < 30) continue;
 				auto found = g_hidden.insert({ h.ref->refID, Occluder{ now, 1.0f } });
 				found.first->second.lastInTheWay = now;
@@ -250,7 +250,7 @@ void OccludersUpdate(TESObjectREFR* player, const float toCamera[3], bool enable
 			{
 				TESObjectREFR* thing = it.Get();
 				if (!thing || !thing->baseForm) continue;
-				bool tree = !indoors && thing->baseForm->typeID == kFormType_Tree;
+				bool tree = !indoors && thing->baseForm->typeID == kForm_Tree;
 				if (!Lasting(thing) || (!tree && (!indoors || !EffectType(thing)))) continue;
 				UInt8* node = SceneNode(thing);
 				float* bound = node ? *(float**)(node + 0x20) : nullptr;
@@ -296,7 +296,7 @@ void OccludersUpdate(TESObjectREFR* player, const float toCamera[3], bool enable
 std::vector<PickHit> PickDrawn(const float origin[3], const float dir[3], float reach, bool bothSides)
 {
 	std::vector<PickHit> hits;
-	UInt8* root = *(UInt8**)0x0116EFB8;	// the scene root
+	UInt8* root = *(UInt8**)G(0x0116EFB8, 0x011F91C8);	// the scene root
 	if (!root) return hits;
 	// Root nodes of the references near the player, to name what a hit belongs to.
 	std::map<UInt8*, TESObjectREFR*> owners;
@@ -307,14 +307,14 @@ std::vector<PickHit> PickDrawn(const float origin[3], const float dir[3], float 
 	if (TESObjectREFR* player = PlayerCharacter::GetSingleton()) if (UInt8* node = SceneNode(player)) owners[node] = player;
 
 	UInt8 pick[0x40] = {};
-	((void* (__thiscall*)(void*, UInt32, UInt32))0x007FBB00)(pick, 0, 8);
+	((void* (__thiscall*)(void*, UInt32, UInt32))G(0x007FBB00, 0x00E98F20))(pick, 0, 8);
 	// +0x10 = only triangles that face the ray. A slab drawn on both sides and seen from its back (the
 	// rubble-strewn floor over the arcade where Lyons' Pride waits, seen from above) is met only with
 	// this off: it covered the squad and the pick did not know of it (2026-11-24).
 	pick[0x10] = bothSides ? 0 : 1;
 	pick[0x11] = 0;	// things switched off count too: what this hides must go on being found, or it would come back and flicker
-	((void (__thiscall*)(void*, void*))0x004345E0)(pick, root);
-	if (((bool (__thiscall*)(void*, const float*, const float*, bool))0x007FBA00)(pick, origin, dir, false))
+	((void (__thiscall*)(void*, void*))G(0x004345E0, 0x00705FC0))(pick, root);
+	if (((bool (__thiscall*)(void*, const float*, const float*, bool))G(0x007FBA00, 0x00E98E20))(pick, origin, dir, false))
 	{
 		UInt8** records = *(UInt8***)(pick + 0x1C);
 		UInt32 count = *(UInt16*)(pick + 0x22);
@@ -333,7 +333,7 @@ std::vector<PickHit> PickDrawn(const float origin[3], const float dir[3], float 
 			hits.push_back(hit);
 		}
 	}
-	((void (__thiscall*)(void*))0x007FBB80)(pick);
+	((void (__thiscall*)(void*))G(0x007FBB80, 0x00E98FA0))(pick);
 	std::sort(hits.begin(), hits.end(), [](const PickHit& a, const PickHit& b) { return a.distance < b.distance; });	// the engine gives them so already; made sure of
 	return hits;
 }
@@ -355,7 +355,7 @@ bool PickWalkSurface(TESObjectCELL* cell, const float origin[3], const float dir
 	for (const PickHit& h : PickDrawn(origin, dir, 12000, true))
 	{
 		UInt8 type = h.ref && h.ref->baseForm ? h.ref->baseForm->typeID : 0;
-		if (!h.ref || h.ref == player || type == kFormType_NPC || type == kFormType_Creature || EffectMesh(h.ref)) continue;
+		if (!h.ref || h.ref == player || type == kForm_NPC || type == kForm_Creature || EffectMesh(h.ref)) continue;
 		if (origin[2] + dir[2] * h.distance > topZ) continue;
 		auto ghost = g_hidden.find(h.ref->refID);
 		if (ghost != g_hidden.end() && ghost->second.fade < 1) continue;

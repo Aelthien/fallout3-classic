@@ -94,7 +94,7 @@ static void LogPlace(const char* when, TESObjectREFR* ref)
 	UInt8* node = ref ? SceneNode(ref) : nullptr;
 	float* bound = node ? *(float**)(node + 0x20) : nullptr;
 	if (bound) Log("combat:   %08X %s at (%.0f %.0f %.0f), drawn at (%.0f %.0f %.0f) r %.0f, AI %d", ref->refID, when, ref->posX, ref->posY, ref->posZ,
-		bound[0], bound[1], bound[2], bound[3], *((UInt8*)ref + 0xB4));
+		bound[0], bound[1], bound[2], bound[3], *((UInt8*)ref + G(0xB4, 0xBC)));
 }
 
 // Where each held actor was stopped. While it waits, the game walks its reference back toward its post with
@@ -175,7 +175,7 @@ static bool AttacksFriend(TESObjectREFR* ref)	// its target is the player's foll
 	TESObjectREFR* target = CombatTargetOf(ref);
 	if (!target || target == Player() || target == ref) return false;
 	if (Condition("GetPlayerTeammate", target) != 0) return true;
-	return ref->baseForm && ref->baseForm->typeID == kFormType_Creature && Condition("GetFactionRelation", target, Player()) >= 2;
+	return ref->baseForm && ref->baseForm->typeID == kForm_Creature && Condition("GetFactionRelation", target, Player()) >= 2;
 }
 static std::set<UInt32> g_foes;
 // A fight in which nobody can get at anybody is broken off, as Fallout 1 let a fight end with no enemy
@@ -320,7 +320,7 @@ static bool LineBlocked(TESObjectREFR* shooter, TESObjectREFR* target, float fro
 		// Only what stops a bullet: statics, moving statics, glass, clutter, trees, props, terrain, ground
 		// (Havok layers 1-4, 9, 10, 13, 17). The rest are zones: a door's detection box (34) read as a wall.
 		bool solid = hit.layer <= 4 ? hit.layer >= 1 : hit.layer == 9 || hit.layer == 10 || hit.layer == 13 || hit.layer == 17;
-		if (solid && hit.ref != shooter && type != kFormType_NPC && type != kFormType_Creature)
+		if (solid && hit.ref != shooter && type != kForm_NPC && type != kForm_Creature)
 		{
 			sprintf(g_blockedBy, "%08X %s type %02X layer %u, %.0f short of the target at (%.0f %.0f %.0f)", hit.ref ? hit.ref->refID : 0, hit.ref ? RefName(hit.ref) : "",
 				type, hit.layer, left, hit.pos[0], hit.pos[1], hit.pos[2]);
@@ -396,7 +396,7 @@ std::string g_aimNode;					// the bone the player's current attack is steered at
 UInt8* BodyPartData(TESObjectREFR* actor)
 {
 	TESForm* base = actor ? actor->baseForm : nullptr;
-	if (!base || (base->typeID != kFormType_NPC && base->typeID != kFormType_Creature)) return nullptr;
+	if (!base || (base->typeID != kForm_NPC && base->typeID != kForm_Creature)) return nullptr;
 	typedef UInt8* (__thiscall* Get_t)(TESForm*);
 	UInt8* data = ((Get_t)(*(void***)base)[96])(base);
 	return data && !IsBadReadPtr(data, 0x74) ? data : nullptr;
@@ -433,7 +433,7 @@ void Attack(TESObjectREFR* target, int chance, const char* part, const char* nod
 	g_playerStruck = true;
 	g_aimNode = node ? node : "";
 	g_wantAttack = true;
-	bool actor = target->baseForm && (target->baseForm->typeID == kFormType_NPC || target->baseForm->typeID == kFormType_Creature);
+	bool actor = target->baseForm && (target->baseForm->typeID == kForm_NPC || target->baseForm->typeID == kForm_Creature);
 	if (actor && std::find(g_thawed.begin(), g_thawed.end(), target) == g_thawed.end())
 	{
 		Queue("SetActorsAI 1", target);
@@ -979,8 +979,8 @@ float CombatWalkBudget()
 // swings through that met air: fourteen at Timmy Neusbaum from 95 away, none landed; from 48 they did.
 static float MeleeGap(TESObjectREFR* attacker, TESObjectREFR* target)
 {
-	float reach = ((float (__thiscall*)(void*))(*(void***)attacker)[0x37C / 4])(attacker) * ((float (__thiscall*)(void*))0x004E6D80)(attacker);
-	return ((float (__cdecl*)(TESObjectREFR*, TESObjectREFR*, int))0x007B8C50)(attacker, target, 0) - reach * 0.9f;	// a tenth kept back: the target may step off while the arm comes round
+	float reach = ((float (__thiscall*)(void*))(*(void***)attacker)[G(0x37C, 0x380) / 4])(attacker) * ((float (__thiscall*)(void*))G(0x004E6D80, 0x00567400))(attacker);
+	return ((float (__cdecl*)(TESObjectREFR*, TESObjectREFR*, int))G(0x007B8C50, 0x009A64D0))(attacker, target, 0) - reach * 0.9f;	// a tenth kept back: the target may step off while the arm comes round
 }
 // The enemy the player is walking up to with a fist or blade, to strike on arrival (Fallout 1's way: a
 // click on an enemy out of reach walks up to it, action points allowing). By id; 0 = nobody.
@@ -1068,7 +1068,7 @@ void CombatFrame()
 			talkChecked = now;
 			talking = false;
 			for (const Combatant& e : g_turns.All())
-				if (e.alive && g_refs[e.id] && LookupFormByID(e.id) == g_refs[e.id] && g_refs[e.id]->baseForm && g_refs[e.id]->baseForm->typeID == kFormType_NPC
+				if (e.alive && g_refs[e.id] && LookupFormByID(e.id) == g_refs[e.id] && g_refs[e.id]->baseForm && g_refs[e.id]->baseForm->typeID == kForm_NPC
 					&& Condition("IsTalking", g_refs[e.id]) != 0) { talking = true; break; }
 		}
 		SetClock(talking ? 1 : kEnemyTurnSpeed);
@@ -1351,7 +1351,7 @@ void CombatTick()
 		if (g_loaded) letGo.clear();
 		if (now - g_loadedAt < 4000)
 			for (TESObjectREFR* a : NearbyActors())
-				if (*((UInt8*)a + 0xB4) == 0 && Condition("GetDead", a) == 0 && letGo.insert(a->refID).second)
+				if (*((UInt8*)a + G(0xB4, 0xBC)) == 0 && Condition("GetDead", a) == 0 && letGo.insert(a->refID).second)
 				{
 					Log("combat: %08X %s was left held (a save made in a fight); let go", a->refID, RefName(a));
 					Release(a);
@@ -1360,7 +1360,7 @@ void CombatTick()
 			for (TESObjectREFR* a : NearbyActors())
 			{
 				int& seen = g_offSeen[a->refID];
-				seen = *((UInt8*)a + 0xB4) == 0 ? seen + 1 : 0;
+				seen = *((UInt8*)a + G(0xB4, 0xBC)) == 0 ? seen + 1 : 0;
 				if (seen == 8 && g_scripted.insert(a->refID).second) Log("combat: %08X %s is run by the game's script (AI off); left out of fights", a->refID, RefName(a));
 			}
 		if (g_loaded)

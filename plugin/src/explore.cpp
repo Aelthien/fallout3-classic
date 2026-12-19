@@ -15,13 +15,13 @@ float PickRadius(UInt8 type)
 {
 	switch (type)
 	{
-	case kFormType_NPC: case kFormType_Creature: return 55;
-	case kFormType_Door: return 80;
-	case kFormType_Container: case kFormType_Terminal: case kFormType_Activator:
-	case kFormType_TalkingActivator: return 60;	// furniture is left out: most of it is invisible idle markers
-	case kFormType_Weapon: case kFormType_Ammo: case kFormType_Armor: case kFormType_Clothing:
-	case kFormType_Misc: case kFormType_AlchemyItem: case kFormType_Book: case kFormType_Note:
-	case kFormType_Key: return 65;	// small things: a generous radius, they were fiddly to hit at 35
+	case kForm_NPC: case kForm_Creature: return 55;
+	case kForm_Door: return 80;
+	case kForm_Container: case kForm_Terminal: case kForm_Activator:
+	case kForm_TalkingActivator: return 60;	// furniture is left out: most of it is invisible idle markers
+	case kForm_Weapon: case kForm_Ammo: case kForm_Armor: case kForm_Clothing:
+	case kForm_Misc: case kForm_AlchemyItem: case kForm_Book: case kForm_Note:
+	case kForm_Key: return 65;	// small things: a generous radius, they were fiddly to hit at 35
 	}
 	return 0;
 }
@@ -57,7 +57,7 @@ const std::vector<TESObjectCELL*>& ExploreCells()
 	if (!own) return cells;
 	cells.push_back(own);
 	UInt8* world = *(UInt8**)((UInt8*)own + 0xC0);
-	SInt32* coords = *(SInt32**)((UInt8*)own + 0x44);
+	SInt32* coords = *(SInt32**)((UInt8*)own + G(0x44, 0x48));
 	UInt32* map = world && !IsBadReadPtr(world, 0x34) ? *(UInt32**)(world + 0x30) : nullptr;
 	if (!map || !coords || IsBadReadPtr(coords, 8) || IsBadReadPtr(map, 16) || !map[1] || IsBadReadPtr((void*)map[2], map[1] * 4)) return cells;
 	struct Entry { Entry* next; UInt32 key; TESObjectCELL* cell; };
@@ -127,7 +127,7 @@ static float PersonAlong(const float origin[3], const float dir[3], TESObjectREF
 		{
 			TESObjectREFR* ref = it.Get();
 			UInt8 type = ref && ref->baseForm ? ref->baseForm->typeID : 0;
-			if (ref == player || !Usable(ref) || (type != kFormType_NPC && type != kFormType_Creature)) continue;
+			if (ref == player || !Usable(ref) || (type != kForm_NPC && type != kForm_Creature)) continue;
 			float t = ((ref->posX - origin[0]) * dir[0] + (ref->posY - origin[1]) * dir[1]) / flat;
 			float dx = origin[0] + dir[0] * t - ref->posX, dy = origin[1] + dir[1] * t - ref->posY, up = origin[2] + dir[2] * t - ref->posZ;
 			// Where the ray enters the body, not where it passes the axis: a desk Desmond stood against was
@@ -184,7 +184,7 @@ TESObjectREFR* ExploreHover(const float origin[3], const float dir[3], float max
 		{
 			UInt8 type = h.ref && h.ref->baseForm ? h.ref->baseForm->typeID : 0;
 			if (h.distance > person) break;
-			if (h.ref == player || !Usable(h.ref) || type == kFormType_NPC || type == kFormType_Creature || origin[2] + dir[2] * h.distance > maxZ) continue;
+			if (h.ref == player || !Usable(h.ref) || type == kForm_NPC || type == kForm_Creature || origin[2] + dir[2] * h.distance > maxZ) continue;
 			// Not a thing the person under the pointer stands inside: Bryan Wilks in his Pulowski shelter
 			// could not be talked to, its roof was always met first (2026-12-03).
 			UInt8* node = person < 1e9f ? SceneNode(h.ref) : nullptr;
@@ -218,7 +218,7 @@ TESObjectREFR* ExploreHover(const float origin[3], const float dir[3], float max
 		{
 			TESObjectREFR* ref = it.Get();
 			UInt8 type = ref && ref->baseForm ? ref->baseForm->typeID : 0;
-			if (ref == player || !Usable(ref) || (type != kFormType_NPC && type != kFormType_Creature)) continue;
+			if (ref == player || !Usable(ref) || (type != kForm_NPC && type != kForm_Creature)) continue;
 			float t = ((ref->posX - origin[0]) * dir[0] + (ref->posY - origin[1]) * dir[1]) / flat;	// nearest to its axis, seen from above
 			float dx = origin[0] + dir[0] * t - ref->posX, dy = origin[1] + dir[1] * t - ref->posY, up = origin[2] + dir[2] * t - ref->posZ;
 			onPerson = dx * dx + dy * dy < 28 * 28 && up > 0 && up < 100;
@@ -246,7 +246,7 @@ TESObjectREFR* ExploreHover(const float origin[3], const float dir[3], float max
 		{
 			TESObjectREFR* ref = it.Get();
 			UInt8 type = ref && ref->baseForm ? ref->baseForm->typeID : 0;
-			if (ref == player || !Usable(ref) || type == kFormType_NPC || type == kFormType_Creature || ref->posZ > maxZ) continue;
+			if (ref == player || !Usable(ref) || type == kForm_NPC || type == kForm_Creature || ref->posZ > maxZ) continue;
 			UInt8* node = SceneNode(ref);
 			float* bound = node ? *(float**)(node + 0x20) : nullptr;
 			if (!bound || bound[3] <= 0 || bound[3] > 150) continue;
@@ -265,7 +265,7 @@ TESObjectREFR* ExploreHover(const float origin[3], const float dir[3], float max
 		TESObjectREFR* ref = it.Get();
 		if (ref == player || !Usable(ref) || ref->posZ > maxZ) continue;	// not usable, or above the ceiling cut
 		float radius = PickRadius(ref->baseForm->typeID);
-		bool actor = ref->baseForm->typeID == kFormType_NPC || ref->baseForm->typeID == kFormType_Creature;
+		bool actor = ref->baseForm->typeID == kForm_NPC || ref->baseForm->typeID == kForm_Creature;
 		if (actor && thingsOnly) continue;
 		// Nothing drawn, nothing to point at: The Pitt's "Gas Valve" activators have no model, and one took
 		// the click meant for the train yard's gate, another the one for a dead slave (2026-11-25).
@@ -325,7 +325,7 @@ bool ExploreTheft(TESObjectREFR* ref)
 	if (!own && ref->parentCell) own = (ExtraOwnership*)ref->parentCell->extraDataList.GetByType(kExtraData_Ownership);
 	TESForm* owner = own ? own->owner : nullptr;
 	if (!owner || IsBadReadPtr(owner, 0x18)) return false;
-	if (owner->typeID == kFormType_Faction) return Condition("GetInFaction", player, owner) == 0;
+	if (owner->typeID == kForm_Faction) return Condition("GetInFaction", player, owner) == 0;
 	return owner != player->baseForm;
 }
 
@@ -336,7 +336,7 @@ bool ExploreTheft(TESObjectREFR* ref)
 bool ExploreKeypadKey(TESObjectREFR* ref)
 {
 	const char* name = ref ? RefName(ref) : "";
-	return ref && ref->baseForm && ref->baseForm->typeID == kFormType_Activator && ((isdigit((unsigned char)name[0]) && !name[1]) || !_stricmp(name, "Enter"));
+	return ref && ref->baseForm && ref->baseForm->typeID == kForm_Activator && ((isdigit((unsigned char)name[0]) && !name[1]) || !_stricmp(name, "Enter"));
 }
 
 // Where a key is: the middle of its drawn shape (the purifier's keys all have one position, 300 units

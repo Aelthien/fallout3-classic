@@ -42,7 +42,7 @@ static void CopyTree(const std::string& from, const std::string& to, const std::
 // Makes Data hold the pack called wanted ("" = none), going by what the record says is there now.
 static void ApplyPack(const std::string& gameDir, const char* wanted, const char* record, bool replace)
 {
-	std::string plugins = gameDir + "Data\\FOSE\\Plugins\\", listPath = plugins + record;
+	std::string plugins = gameDir + PLUGIN_DIR, listPath = plugins + record;
 	std::string current, line;
 	std::vector<std::string> files;
 	{
@@ -95,7 +95,7 @@ static void ApplyPack(const std::string& gameDir, const char* wanted, const char
 
 void ApplySkin(const std::string& gameDir)
 {
-	std::string ini = gameDir + "Data\\FOSE\\Plugins\\isometric.ini";
+	std::string ini = gameDir + PLUGIN_DIR "isometric.ini";
 	bool music = GetPrivateProfileIntA("Sound", "ClassicMusic", 0, ini.c_str()) != 0;
 	// The game keeps its own interface and fonts: the Revelation skin and the classic font, which earlier
 	// versions put in on request, are taken out if a record says they are still in Data.

@@ -10,6 +10,9 @@
 #include "fose/GameExtraData.h"
 #include "fose/GameSettings.h"
 #include "fose_common/SafeWrite.h"
+#ifdef GAME_NV
+#include "fose/GameData.h"
+#endif
 #include <algorithm>
 #include <cstdarg>
 #include <string>
@@ -50,7 +53,7 @@ void Log(const char* fmt, ...)
 // FOSE's InterfaceManager::IsMenuVisible reads a table address that is wrong on this exe.
 bool MenuVisible(UInt32 menuType)
 {
-	return ((bool (__cdecl*)(UInt32, UInt32))0x0061AC60)(menuType, 0);
+	return ((bool (__cdecl*)(UInt32, UInt32))G(0x0061AC60, 0x00702680))(menuType, 0);
 }
 
 // Runs one line exactly as the console does for a typed line (sequence at 0x0062C783 in the
@@ -61,7 +64,7 @@ bool MenuMode()
 {
 	// The face editor (Pinkerton's surgery, ShowRaceMenu) is not menu mode to the game: the mode's pointer
 	// stayed and the left button was blocked over it (2026-12-03).
-	return ((bool (__cdecl*)())0x00619160)() || MenuVisible(kMenuType_RaceSex);
+	return ((bool (__cdecl*)())G(0x00619160, 0x00702360))() || MenuVisible(kMenuType_RaceSex);
 }
 
 // The one-line status display. Slot 0 is combat, slot 1 is exploring; combat wins when both have text.
@@ -82,11 +85,11 @@ void RunConsoleLine(const char* line, void* onRef)
 	void* selectedRef = onRef ? onRef : *(void**)((UInt8*)InterfaceManager::GetSingleton() + 0xF0);
 	__declspec(align(16)) UInt8 script[0x200] = {};	// larger than the engine's Script object
 
-	((ScriptFn)0x00517010)(script);							// Script::Script
-	((ScriptFn)0x004553B0)(script);							// mark as temporary form
-	((SetTextFn)0x00517450)(script, line);
-	((RunFn)0x00518D30)(script, *(void**)console, 1, selectedRef);	// 1 = console compiler
-	((ScriptFn)0x00519960)(script);							// Script::~Script
+	((ScriptFn)G(0x00517010, 0x005AA0F0))(script);							// Script::Script
+	((ScriptFn)G(0x004553B0, 0x00484490))(script);							// mark as temporary form
+	((SetTextFn)G(0x00517450, 0x005ABE50))(script, line);
+	((RunFn)G(0x00518D30, 0x005AC400))(script, *(void**)console, 1, selectedRef);	// 1 = console compiler
+	((ScriptFn)G(0x00519960, 0x005AA1A0))(script);							// Script::~Script
 }
 
 // ---- world camera (layout read from the BSSceneGraph constructor at 0x00AAF1A0) ----
@@ -95,7 +98,7 @@ void RunConsoleLine(const char* line, void* onRef)
 // (each: 3x3 rotation, position, scale). NiCamera frustum +0xDC (l, r, t, b, near, far, ortho).
 static UInt8* WorldCamera()
 {
-	UInt8* sceneGraph = *(UInt8**)0x0107A224;
+	UInt8* sceneGraph = *(UInt8**)G(0x0107A224, 0x011DEB7C);
 	return sceneGraph ? *(UInt8**)(sceneGraph + 0xAC) : nullptr;
 }
 
@@ -178,7 +181,7 @@ static std::vector<UInt8*> CellMeshes()
 	std::vector<UInt8*> meshes;
 	for (TESObjectCELL* c : ExploreCells())
 	{
-		UInt32* h = c ? *(UInt32**)((UInt8*)c + 0x60) : nullptr;
+		UInt32* h = c ? *(UInt32**)((UInt8*)c + G(0x60, 0x64)) : nullptr;
 		if (!h || IsBadReadPtr(h, 12) || !h[1] || h[2] > 64 || IsBadReadPtr((void*)h[1], h[2] * 4)) continue;
 		for (UInt32 i = 0; i < h[2]; ++i)
 			if (UInt8* m = ((UInt8**)h[1])[i]) meshes.push_back(m);
@@ -398,7 +401,7 @@ static TESObjectREFR* DoorAhead(PlayerCharacter* player, int* state)
 	for (auto it = player->parentCell->objectList.Begin(); !it.End(); ++it)
 	{
 		TESObjectREFR* ref = it.Get();
-		if (!ref || !ref->baseForm || ref->baseForm->typeID != kFormType_Door) continue;
+		if (!ref || !ref->baseForm || ref->baseForm->typeID != kForm_Door) continue;
 		if (ref->extraDataList.HasType(kExtraData_Teleport)) continue;	// a door to another cell is used only when clicked
 		// Not one switched off: Calvert Mansion's foyer has a locked door the game disables until the siege
 		// (not drawn, no collision), and every walk into the foyer "stopped at a locked door" (2026-11-25).
@@ -482,7 +485,7 @@ static void FollowGoal(PlayerCharacter* player)
 		// waited, and every walk up to her ended where she had been (Mothership Zeta, 2026-11-26).
 		UInt8 type = g_goal.use->baseForm ? g_goal.use->baseForm->typeID : 0;
 		static DWORD lastChase = 0;
-		if ((type == kFormType_NPC || type == kFormType_Creature) && !g_goal.atShape && now - lastChase > 1000
+		if ((type == kForm_NPC || type == kForm_Creature) && !g_goal.atShape && now - lastChase > 1000
 			&& hypotf(g_goal.use->posX - g_goal.x, g_goal.use->posY - g_goal.y) > 150)
 		{
 			lastChase = now;
@@ -723,7 +726,7 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 			// Not a door to another place: Fallout 1 kept the player on the map until the fight was over. A click
 			// beside an alien on the Bridge's arrival pad used its teleporter, and the fight went back and forth
 			// between two cells (Mothership Zeta, 2026-12-03).
-			if (thing && thing->baseForm && thing->baseForm->typeID == kFormType_Door && thing->extraDataList.HasType(kExtraData_Teleport))
+			if (thing && thing->baseForm && thing->baseForm->typeID == kForm_Door && thing->extraDataList.HasType(kExtraData_Teleport))
 			{
 				if (pressed) HudLog("You cannot leave during a fight.");
 				thing = nullptr;
@@ -741,16 +744,16 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 			TESObjectREFR* hover = ExploreHover(origin, dir, cutZ, onSurface ? hit : nullptr);
 			if (rightPressed) Log("right: pointer (%ld %ld) over %08lX", cursor.x, cursor.y, hover ? hover->refID : 0);
 			// Right button on a character: attack it (asks once more first), as Fallout 1's attack cursor.
-			if (rightPressed && hover && hover->baseForm && (hover->baseForm->typeID == kFormType_NPC || hover->baseForm->typeID == kFormType_Creature))
+			if (rightPressed && hover && hover->baseForm && (hover->baseForm->typeID == kForm_NPC || hover->baseForm->typeID == kForm_Creature))
 				CombatProvoke(hover);
 			else if (rightPressed && hover) CombatShootThing(hover);
 			// A nameless breakable thing (Warrington's electric boxes, moveable statics that blow): the first
 			// drawn under the pointer, as the game's own crosshair would take it (Tenpenny Tower, 2026-12-03).
 			else if (rightPressed)
 				for (const PickHit& h : PickDrawn(origin, dir, 12000))
-					if (h.ref && h.ref != player && h.ref->baseForm && h.ref->baseForm->typeID != kFormType_Static)	// walls between are cut or faded
+					if (h.ref && h.ref != player && h.ref->baseForm && h.ref->baseForm->typeID != kForm_Static)	// walls between are cut or faded
 					{
-						if (h.ref->baseForm->typeID == kFormType_MoveableStatic) CombatShootThing(h.ref);
+						if (h.ref->baseForm->typeID == kForm_MoveableStatic) CombatShootThing(h.ref);
 						break;
 					}
 			if (pressed)
@@ -828,7 +831,7 @@ bool WorldToScreen(const float p[3], POINT* out)
 // Calls f for every room of the scene: (room, its bound's shape). False from f ends the walk.
 template <typename F> static void EachRoom(F f)
 {
-	UInt8* scene = *(UInt8**)0x0116EFB8;
+	UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 	UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
 	int guard = 0;
 	for (UInt8** node = graph ? *(UInt8***)(graph + 0x20) : nullptr; node && guard < 500 && !IsBadReadPtr(node, 12); node = (UInt8**)node[0], ++guard)
@@ -858,7 +861,7 @@ static void* __cdecl RoomForCamera(void* room, void* camera)
 	// a state at +0x40 that the engine sets to 0 every frame (0x00436B40) and this function reads: 0 = to
 	// be tested, 1 = in use, anything else = passed over (0x00AE4733). They are all marked passed over,
 	// the scene's (portal graph +0x08) and each room's (+0xC0), for this camera.
-	UInt8* scene = *(UInt8**)0x0116EFB8;
+	UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 	UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
 	auto passOver = [](UInt8** item)
 	{
@@ -878,7 +881,7 @@ static void* __cdecl RoomForCamera(void* room, void* camera)
 	{
 		// shortcut: boxes only (every room seen so far is one); a room of another shape is never the answer.
 		const float* c = (const float*)(shape + 0x0C);
-		if (*(UInt32*)shape != 0x00DBEEF4) return true;
+		if (*(UInt32*)shape != G(0x00DBEEF4, 0x0101E8E4)) return true;
 		float away = 0;	// squared distance from the box; 0 inside
 		for (int i = 0; i < 3; ++i)
 		{
@@ -945,12 +948,12 @@ static void __cdecl OpenOtherRooms(void* scene, void* room, void* camera, void* 
 		if (!frustum && *(UInt32*)(shape + 8) == 1) return true;	// open already
 		if (!frustum)
 		{
-			frustum = ((void* (__thiscall*)(void*, UInt32))0x0086B930)((void*)0x01090A78, 0xA4);
+			frustum = ((void* (__thiscall*)(void*, UInt32))G(0x0086B930, 0x00AA3E40))((void*)G(0x01090A78, 0x011F6238), 0xA4);
 			if (!frustum) return true;
-			frustum = ((void* (__thiscall*)(void*))0x00AA8410)(frustum);
-			((void (__thiscall*)(void*, void*))0x004344F0)(room, frustum);
+			frustum = ((void* (__thiscall*)(void*))G(0x00AA8410, 0x00C47660))(frustum);
+			((void (__thiscall*)(void*, void*))G(0x004344F0, 0x0045C4E0))(room, frustum);
 		}
-		((void (__thiscall*)(void*, void*))0x00AA7C50)(frustum, camera);
+		((void (__thiscall*)(void*, void*))G(0x00AA7C50, 0x00C47980))(frustum, camera);
 		*(UInt32*)(shape + 8) = 1;
 		int inner = 0;
 		for (UInt8** item = *(UInt8***)(room + 0xD0); item && inner < 500 && !IsBadReadPtr(item, 12); item = (UInt8**)item[0], ++inner)
@@ -968,8 +971,8 @@ __declspec(naked) static void OpenRoomsOriginal()
 	__asm
 	{
 		push -1
-		push 0x00C77F28
-		push 0x00AE4667
+		push G(0x00C77F28, 0x00F279D8)
+		push G(0x00AE4667, 0x00B5F177)
 		ret
 	}
 }
@@ -1051,18 +1054,32 @@ static void RimTick(PlayerCharacter* player, const float toCamera[3])
 	agree = 0;
 	g_rimCut = rim;
 }
+#ifdef GAME_NV
+// Tale of Two Wastelands: the load index of its converted Fallout3.esm (06 in TTW's own order), 0xFF in plain New
+// Vegas. A Fallout 3 record of it is (index << 24) | its id in that file. Asked only in game, after the load.
+static UInt8 Fo3Index()
+{
+	static UInt8 index = 0;	// 0 is FalloutNV.esm's, so it means "not looked up yet"
+	if (!index) { const ModInfo* mod = DataHandler::Get()->LookupModByName("Fallout3.esm"); index = mod ? mod->modIndex : 0xFF; }
+	return index;
+}
+#endif
 static void RoofTick(PlayerCharacter* player, const float toCamera[3])
 {
 	bool outdoors = !(*((UInt8*)player->parentCell + 0x24) & 1);
 	if (!outdoors) { g_roofCutOn = false; g_rimCut = 0; return; }	// the cell's own set-up has the cut now
 	RimTick(player, toCamera);
-	// Only in the Wasteland itself (worldspace 0000003C; a cell's worldspace is at +0xC0). Megaton, a
+	// Only in the Wasteland itself (worldspace 0000003C; New Vegas's WastelandNV 000DA726; a cell's worldspace is at +0xC0). Megaton, a
 	// world of its own, lies in a crater: under one of its roofs the cut took the whole town away and left
 	// the sky (2026-11-24). The cut reads where the ground round the player is level or open on a side.
 	// The add-ons' worlds too (load index above 00): The Pitt's gate lies under its street level, a slab
 	// that covered everything but a hole round the player (2026-11-25).
+	// Tale of Two Wastelands: Fallout 3's worlds are in its converted Fallout3.esm, which stands in for Fallout 3's
+	// load index 00 here: the Capital Wasteland is its 07EA1F, Megaton and the D.C. worlds are left out as on Fallout 3.
 	TESForm* world = *(TESForm**)((UInt8*)player->parentCell + 0xC0);
-	if (!world || (world->refID != 0x0000003C && world->refID >> 24 == 0)) { RoofCut(false); g_isoCutHeight = g_rimCut; return; }
+	UInt8 from = world ? world->refID >> 24 : 0;
+	bool wasteland = world && (world->refID == G(0x0000003C, 0x000DA726) || GN(false, from == Fo3Index() && (world->refID & 0xFFFFFF) == 0x07EA1F));
+	if (!wasteland && (!world || from == 0 || from == G(0, Fo3Index()))) { RoofCut(false); g_isoCutHeight = g_rimCut; return; }
 	g_isoCutHeight = g_roofCutOn ? g_roofCut : g_rimCut;	// a cell change outdoors sets it to 0 by itself
 	static int agree = 0;
 	float head[3] = { player->posX, player->posY, player->posZ + 130 }, above[3] = { head[0], head[1], head[2] + 300 };	// low roofs only: a walkway far overhead (Megaton) should not cut the town
@@ -1091,9 +1108,9 @@ static void ShowBodyInTalk(PlayerCharacter* player, bool show)
 		armsLeftOut = nullptr;
 		return;
 	}
-	UInt8* loaded = *(UInt8**)((UInt8*)player + 0x5C);
+	UInt8* loaded = *(UInt8**)((UInt8*)player + G(0x5C, 0x64));
 	UInt8* body = loaded ? *(UInt8**)(loaded + 0x14) : nullptr;
-	UInt8* arms = *(UInt8**)((UInt8*)player + 0x5F0);
+	UInt8* arms = *(UInt8**)((UInt8*)player + G(0x5F0, 0x694));
 	if (!body || body == arms) return;
 	*(UInt32*)(body + 0x30) &= ~1u;
 	if (arms) { *(UInt32*)(arms + 0x30) |= 1; armsLeftOut = arms; }
@@ -1111,10 +1128,10 @@ static void SunFollowView(bool on)
 	static UInt8* light = nullptr;
 	static float real[9], written[3];
 	static bool turned = false;
-	UInt8* scene = *(UInt8**)0x0116EFB8;
+	UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 	UInt8* holder = scene ? *(UInt8**)(scene + 0xE0) : nullptr;
 	UInt8* now = holder ? *(UInt8**)(holder + 0xF8) : nullptr;
-	if (!now || *(UInt32*)now != 0x00E230BC) return;
+	if (!now || *(UInt32*)now != G(0x00E230BC, 0x0109D7B4)) return;
 	if (now != light) { light = now; turned = false; }
 	float* local = (float*)(light + 0x34);
 	float* world = (float*)(light + 0x68);
@@ -1152,7 +1169,7 @@ static void SunFollowView(bool on)
 static bool g_sunFollows = false;	// set by the camera hook each frame
 static void __fastcall SunUpdateHook(void* sun, void*, void* a, void* b)
 {
-	((void (__thiscall*)(void*, void*, void*))0x00580050)(sun, a, b);
+	((void (__thiscall*)(void*, void*, void*))G(0x00580050, 0x00641830))(sun, a, b);
 	SunFollowView(g_sunFollows);
 }
 
@@ -1165,9 +1182,9 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		// The first-person crosshair means nothing in this view. The HUD shows it again on every mode
 		// change, so it is hidden every frame. HUDMainMenu* 0x010762B4, crosshair tile +0x12C, trait
 		// 0xFA3 = visible, Tile::GetValue 0x00BECF40 (all from Fallout3-FLOW's notes).
-		UInt8* hud = *(UInt8**)0x010762B4;
+		UInt8* hud = *(UInt8**)G(0x010762B4, 0x011D96C0);
 		Tile* crosshair = hud ? *(Tile**)(hud + 0x12C) : nullptr;
-		if (crosshair && ((float (__thiscall*)(Tile*, UInt32))0x00BECF40)(crosshair, 0xFA3) > 0)
+		if (crosshair && ((float (__thiscall*)(Tile*, UInt32))G(0x00BECF40, 0x00A011B0))(crosshair, 0xFA3) > 0)
 			CALL_MEMBER_FN(crosshair, SetFloatValue)(0xFA3, 0, true);
 	}
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
@@ -1209,7 +1226,7 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		if (!player->bThirdPerson && !MenuVisible(kMenuType_Dialog) && !MenuVisible(kMenuType_Barter) && GetTickCount() - lastAsked > 500)
 		{
 			lastAsked = GetTickCount();
-			((bool (__thiscall*)(PlayerCharacter*, char))0x00775430)(player, 0);
+			((bool (__thiscall*)(PlayerCharacter*, char))G(0x00775430, 0x00950110))(player, 0);
 			Log("mode: the game went to first person; third person asked for again");
 		}
 		const float deg = 3.14159265f / 180;
@@ -1249,7 +1266,7 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		{
 			// DirectInput mouse wheel delta (OSInputGlobals* 0x011795C4, DIMOUSESTATE2::lZ at +0x1B2C).
 			// Fallout 3 acquires the mouse in DISCL_EXCLUSIVE by default, so WM_MOUSEWHEEL never arrives.
-			UInt8* input = *(UInt8**)0x011795C4;
+			UInt8* input = *(UInt8**)G(0x011795C4, 0x011F35CC);
 			if (input && !IsBadReadPtr(input + 0x1B2C, 4))
 			{
 				SInt32 dz = *(SInt32*)(input + 0x1B2C);
@@ -1305,17 +1322,17 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		}
 	}
 	g_sunFollows = g_iso && !headShot && player && player->parentCell && !(*((UInt8*)player->parentCell + 0x24) & 1) && !MenuVisible(kMenuType_RaceSex);
-	((void (__thiscall*)(UInt8*, void*))0x008264C0)(node, updateData);
+	((void (__thiscall*)(UInt8*, void*))G(0x008264C0, 0x00A59C60))(node, updateData);
 }
 
 // Replacement for NiCamera::SetViewFrustum (0x00839F90, a 0x94-byte leaf the engine calls about
 // four times a frame). Same behaviour as the original, except that the world camera gets a
 // parallel-projection frustum while iso mode asks for one.
-struct NiFrustum { float left, right, top, bottom, nearPlane, farPlane; UInt8 ortho; };
+struct CamFrustum { float left, right, top, bottom, nearPlane, farPlane; UInt8 ortho; };
 
-static void __fastcall SetViewFrustumHook(UInt8* camera, void*, const NiFrustum* frustum)
+static void __fastcall SetViewFrustumHook(UInt8* camera, void*, const CamFrustum* frustum)
 {
-	NiFrustum iso;
+	CamFrustum iso;
 	if (g_iso && camera == WorldCamera() && !MenuVisible(kMenuType_RaceSex) && TalkFrustum(frustum->top / frustum->right, &iso.left, &iso.right, &iso.top, &iso.bottom, &iso.nearPlane, &iso.farPlane))
 	{
 		iso.ortho = 0;
@@ -1338,7 +1355,7 @@ static void __fastcall SetViewFrustumHook(UInt8* camera, void*, const NiFrustum*
 	if (farOverRatio > nearPlane) nearPlane = farOverRatio;
 	float minNear = *(float*)(camera + 0xF8);
 	if (minNear > nearPlane) nearPlane = minNear;
-	NiFrustum* out = (NiFrustum*)(camera + 0xDC);
+	CamFrustum* out = (CamFrustum*)(camera + 0xDC);
 	out->left = frustum->left;
 	out->right = frustum->right;
 	out->top = frustum->top;
@@ -1377,12 +1394,12 @@ static Tile* FindTile(Tile* tile, const char* name, int depth)
 
 static void SyncMenuCursor()
 {
-	UInt8* manager = *(UInt8**)0x01075B24;
+	UInt8* manager = *(UInt8**)G(0x01075B24, 0x011D8A80);
 	UInt8* tile = manager ? *(UInt8**)(manager + 0x28) : nullptr;
 	UInt8* node = tile ? *(UInt8**)(tile + 0x2C) : nullptr;
 	POINT cursor;
 	RECT client;
-	float width = (float)*(int*)0x00F4CC4C, height = (float)*(int*)0x00F4CC50;	// the size the manager works in, pixels
+	float width = (float)*(int*)G(0x00F4CC4C, 0x0118947C), height = (float)*(int*)G(0x00F4CC50, 0x01189480);	// the size the manager works in, pixels
 	if (!g_pointerMenu || !node || width <= 0 || height <= 0 || !GetCursorPos(&cursor) || !ScreenToClient(g_hwnd, &cursor)
 		|| !GetClientRect(g_hwnd, &client) || client.right <= 0 || client.bottom <= 0) return;
 	float x = cursor.x * width / client.right, y = cursor.y * height / client.bottom;
@@ -1416,7 +1433,7 @@ static void PlacePipboyPages()
 	for (const auto& page : pages)
 	{
 		Menu* menu = MenuVisible(page.type) ? (Menu*)InterfaceManager::GetMenuByType(page.type) : nullptr;
-		Tile* root = menu ? (Tile*)menu->tileMenu : nullptr;
+		Tile* root = menu ? (Tile*)menu->GN(tileMenu, tile) : nullptr;
 		if (!root) continue;
 		CALL_MEMBER_FN(root, SetFloatValue)(kTileValue_x, g_iso ? (width - 1024) / 2 : 0, true);
 		CALL_MEMBER_FN(root, SetFloatValue)(kTileValue_y, g_iso ? (960 - 768) / 2.0f : 0, true);
@@ -1453,7 +1470,7 @@ __declspec(naked) static void DrawMenusHook()
 		pushad
 		call BeforeMenus
 		popad
-		mov eax, 0x006268D0
+		mov eax, G(0x006268D0, 0x007134D0)
 		jmp eax
 	}
 }
@@ -1473,7 +1490,7 @@ __declspec(naked) static void DrawMenusHook()
 // shortcut: measured at 16:9 (1280x720 and 3840x2160); other shapes follow the same rule untested.
 static void __cdecl AdjustScissor(LONG* rect)
 {
-	float height = (float)*(int*)0x00F4CC50;	// the size the manager works in, pixels
+	float height = (float)*(int*)G(0x00F4CC50, 0x01189480);	// the size the manager works in, pixels
 	if (!g_flatPipboy || height <= 0) return;
 	float across = height / 960, down = height / 720;
 	rect[0] = (LONG)(rect[0] * across);
@@ -1492,8 +1509,8 @@ __declspec(naked) static void ScissorHook()
 		call AdjustScissor
 		add esp, 4
 		popad
-		mov eax, ds:[0x01175A98]	// the replaced instruction
-		push 0x00B0D975
+		mov eax, ds:[G(0x01175A98, 0x011FFA10)]	// the replaced instruction
+		push G(0x00B0D975, 0x00B97D25)
 		ret
 	}
 }
@@ -1547,9 +1564,16 @@ __declspec(naked) static void UIMessageHook()
 		test al, al
 		popad					// leaves the flags alone
 		jnz swallow
+#ifdef GAME_NV
+		push ebp				// New Vegas builds this function unoptimised: its first 5 bytes are these
+		mov ebp, esp
+		push -1
+		push 0x007052F5
+#else
 		push -1
 		push 0x00C80228
 		push 0x0061B857
+#endif
 		ret
 	swallow:
 		mov eax, 1
@@ -1559,27 +1583,39 @@ __declspec(naked) static void UIMessageHook()
 
 static void InstallCameraHook()
 {
+#ifdef GAME_NV
+	// push ebp / mov ebp, esp / push -1: five bytes, all replaced by the jump
+	if (*(UInt32*)0x007052F0 == 0x6AEC8B55 && *(UInt8*)0x007052F4 == 0xFF) WriteRelJump(0x007052F0, (UInt32)UIMessageHook);
+	else Log("message hook NOT installed: unexpected code at 007052F0");
+#else
 	if (*(UInt32*)0x0061B850 == 0x2868FF6A && *(UInt32*)0x0061B853 == 0x00C80228)
 	{
 		WriteRelJump(0x0061B850, (UInt32)UIMessageHook);
 		SafeWrite16(0x0061B855, 0x9090);
 	}
 	else Log("message hook NOT installed: unexpected code at 0061B850");
-	if (*(UInt8*)0x00B0D970 == 0xA1 && *(UInt32*)0x00B0D971 == 0x01175A98) WriteRelJump(0x00B0D970, (UInt32)ScissorHook);
+#endif
+	if (*(UInt8*)G(0x00B0D970, 0x00B97D20) == 0xA1 && *(UInt32*)G(0x00B0D971, 0x00B97D21) == G(0x01175A98, 0x011FFA10))
+		WriteRelJump(G(0x00B0D970, 0x00B97D20), (UInt32)ScissorHook);
+	else Log("clip hook NOT installed: unexpected code at the scissor function");
+	// shortcut: New Vegas's menu pick scales the rectangle itself on scaled menus (0x007126C0, unoptimised, no
+	// such cmp to borrow); the Fallout 3 patch is left out there until a flat page at 4K shows it is needed.
+#ifndef GAME_NV
 	if (*(UInt32*)0x00625259 == 0x17247C80 && *(UInt8*)0x0062525D == 0) WriteRelJump(0x00625259, (UInt32)PickBoundsHook);
-	else Log("clip hook NOT installed: unexpected code at 00B0D970");
-	if (*(UInt8*)0x0062714D == 0xE8) WriteRelCall(0x0062714D, (UInt32)DrawMenusHook);
+	else Log("pick hook NOT installed: unexpected code at 00625259");
+#endif
+	if (*(UInt8*)G(0x0062714D, 0x007144D3) == 0xE8) WriteRelCall(G(0x0062714D, 0x007144D3), (UInt32)DrawMenusHook);
 	else Log("menu drawing hook NOT installed: unexpected code at 0062714D");
 	// expected bytes: call 008264C0 / mov edx,[esp+4]
-	if (*(UInt32*)0x00DE8058 == 0x00580050) SafeWrite32(0x00DE8058, (UInt32)SunUpdateHook);
+	if (*(UInt32*)G(0x00DE8058, 0x0104F2A4) == G(0x00580050, 0x00641830)) SafeWrite32(G(0x00DE8058, 0x0104F2A4), (UInt32)SunUpdateHook);
 	else Log("sun hook NOT installed: unexpected entry at 00DE8058");
-	if (*(UInt8*)0x0077E538 != 0xE8 || *(UInt32*)0x00839F90 != 0x0424548B)
+	if (*(UInt8*)G(0x0077E538, 0x0094BE00) != 0xE8 || *(UInt32*)G(0x00839F90, 0x00A6FAF0) != 0x0424548B)
 	{
 		Log("camera hooks NOT installed: unexpected code at 0077E538 or 00839F90");
 		return;
 	}
-	WriteRelCall(0x0077E538, (UInt32)CameraNodeUpdateHook);
-	WriteRelJump(0x00839F90, (UInt32)SetViewFrustumHook);
+	WriteRelCall(G(0x0077E538, 0x0094BE00), (UInt32)CameraNodeUpdateHook);
+	WriteRelJump(G(0x00839F90, 0x00A6FAF0), (UInt32)SetViewFrustumHook);
 	// The mod uses things through a console line ("Activate player 1"), and a console line turns on the
 	// engine's debug printing for its thread (byte +0x250 of the thread's block). A conversation opened
 	// by that activation runs its topics' tests with the printing on, and the test "is offering services"
@@ -1588,14 +1624,15 @@ static void InstallCameraHook()
 	// Its "printing on?" jump is made unconditional: that test never prints.
 	// shortcut: this one test only, the one seen to crash; another test that prints through a missing
 	// actor would need the same, or the activation made without the console.
-	if (*(UInt8*)0x005125BC == 0x74) SafeWrite8(0x005125BC, 0xEB);
+	if (*(UInt8*)G(0x005125BC, 0x005A2B59) == 0x74) SafeWrite8(G(0x005125BC, 0x005A2B59), 0xEB);
 	// The room-opening function starts "push -1 / push 0x00C77F28" (7 bytes): the hook repeats them.
-	if (*(UInt16*)0x00AE4660 == 0xFF6A && *(UInt8*)0x00AE4662 == 0x68 && *(UInt32*)0x00AE4663 == 0x00C77F28)
+	if (*(UInt16*)G(0x00AE4660, 0x00B5F170) == 0xFF6A && *(UInt8*)G(0x00AE4662, 0x00B5F172) == 0x68
+		&& *(UInt32*)G(0x00AE4663, 0x00B5F173) == G(0x00C77F28, 0x00F279D8))
 	{
-		WriteRelJump(0x00AE4660, (UInt32)OpenRoomsHook);
-		SafeWrite16(0x00AE4665, 0x9090);
+		WriteRelJump(G(0x00AE4660, 0x00B5F170), (UInt32)OpenRoomsHook);
+		SafeWrite16(G(0x00AE4665, 0x00B5F175), 0x9090);
 	}
-	else Log("rooms: hook NOT installed: unexpected code at 00AE4660");
+	else Log("rooms: hook NOT installed: unexpected code at the room-opening function");
 }
 
 // ---- interior ceiling cut (spike S5) -------------------------------------------
@@ -1608,7 +1645,7 @@ float g_isoCutHeight = 0;	// game units above the player's feet; 0 = no cut
 float g_isoCamPos[3];		// where the camera hook put the camera this frame
 float g_isoCutZ = 0;
 typedef void (__thiscall* SetupCamera_t)(void* renderer, const float* pos, const float* dir, const float* up,
-	const float* right, const NiFrustum* frustum, const float* viewport);
+	const float* right, const CamFrustum* frustum, const float* viewport);
 static SetupCamera_t g_origSetupCamera = nullptr;
 static bool g_cutOn = false;	// the cut's clip plane is switched on right now
 static int g_camDebug = 0;		// camera set-ups still to log ("!camdbg")
@@ -1622,7 +1659,7 @@ static int g_passDraws = 0, g_passTriangles = 0, g_passBig = 0;	// draw calls si
 // at the first of: the engine moving to another target, a copy out of the world's (with anti-aliasing
 // the world is a multisampled surface, copied out for the image space), or a full-screen pass. The
 // trace "!ringdbg" logs a few frames of it.
-struct RingCamera { float pos[3], dir[3], up[3], right[3]; NiFrustum frustum; };
+struct RingCamera { float pos[3], dir[3], up[3], right[3]; CamFrustum frustum; };
 static RingCamera g_ringCam;		// the isometric camera as last set up
 static bool g_isoCamOn = false;		// it is the camera set up right now
 static bool g_ringPlayer = false;	// wanted (hud.cpp, IsoRingWanted)
@@ -1680,7 +1717,7 @@ void IsoRingWanted(bool player, float reach)
 }
 
 static void __fastcall SetupCameraHook(void* renderer, void*, const float* pos, const float* dir, const float* up,
-	const float* right, const NiFrustum* frustum, const float* viewport)
+	const float* right, const CamFrustum* frustum, const float* viewport)
 {
 	g_origSetupCamera(renderer, pos, dir, up, right, frustum, viewport);
 	IDirect3DDevice9* device = *(IDirect3DDevice9**)((UInt8*)renderer + 0x288);
@@ -1751,7 +1788,7 @@ static int g_maxFps = 60;	// ini [General] MaxFPS; 0 = no cap
 static RingVertex RingPoint(const float p[3], float width, float height, BYTE alpha)
 {
 	const RingCamera& c = g_ringCam;
-	const NiFrustum& f = c.frustum;
+	const CamFrustum& f = c.frustum;
 	float rel[3] = { p[0] - c.pos[0], p[1] - c.pos[1], p[2] - c.pos[2] };
 	float x = rel[0] * c.right[0] + rel[1] * c.right[1] + rel[2] * c.right[2];
 	float y = rel[0] * c.up[0] + rel[1] * c.up[1] + rel[2] * c.up[2];
@@ -2056,7 +2093,7 @@ static HRESULT __stdcall SetVertexShaderHook(IDirect3DDevice9* d, IDirect3DVerte
 static void ParticleScale(IDirect3DDevice9* d)
 {
 	if (!g_particleShader || !g_isoCamOn) return;
-	const NiFrustum& f = g_ringCam.frustum;
+	const CamFrustum& f = g_ringCam.frustum;
 	float scale[4] = { 2 / (f.right - f.left), 2 / (f.top - f.bottom), 0, 0 };
 	static bool logged = false;
 	if (!logged)
@@ -2096,7 +2133,7 @@ static HRESULT __stdcall DrawIndexedHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE t
 		// nothing hides the player from a camera above. The plane is the ceiling cut's (SetupCameraHook).
 		if (g_isoCamOn)
 		{
-			const NiFrustum& f = g_ringCam.frustum;
+			const CamFrustum& f = g_ringCam.frustum;
 			float plane[4] = { 0, -g_ringCam.up[2] * (f.top - f.bottom) / 2, -g_ringCam.dir[2] * (f.farPlane - f.nearPlane),
 				g_ghostFloorZ - g_ringCam.pos[2] - g_ringCam.dir[2] * f.nearPlane };
 			DWORD planes = 0, alphaTest = FALSE;
@@ -2133,12 +2170,12 @@ static HRESULT __stdcall DrawIndexedUPHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE
 // Called from Tick until the renderer exists. patch = false only logs what it found.
 static bool InstallRendererHook(bool patch)
 {
-	void*** renderer = *(void****)0x0108F048;
+	void*** renderer = *(void****)G(0x0108F048, 0x011F4748);
 	if (!renderer) return false;
 	void** vtable = *renderer;
 	void** device = *(void***)((UInt8*)renderer + 0x288);
 	UInt32 entry = (UInt32)vtable[0x63];
-	bool sane = entry > 0x00401000 && entry < 0x00D90000 && device && (UInt32)*device > 0x01200000;
+	bool sane = entry > 0x00401000 && entry < G(0x00D90000, 0x00FDE58B) && device && (UInt32)*device > G(0x01200000, 0x01500000);
 	Log("renderer %p vtable %p SetupCamera slot -> %08lX, device %p (vtable %p): %s", renderer, vtable, entry,
 		device, device ? *device : nullptr, sane ? "looks right" : "NOT as expected");
 	if (patch && sane && !g_origSetupCamera)
@@ -2183,7 +2220,7 @@ static float g_shotAim[3];
 
 static void __fastcall MuzzleAimHook(TESObjectREFR* projectile)
 {
-	((void (__fastcall*)(TESObjectREFR*))0x007CA1C0)(projectile);
+	((void (__fastcall*)(TESObjectREFR*))G(0x007CA1C0, 0x009BD860))(projectile);
 	if (!g_steerShot) return;
 	float dx = g_shotAim[0] - projectile->posX, dy = g_shotAim[1] - projectile->posY, dz = g_shotAim[2] - projectile->posZ;
 	static int shown = 0;
@@ -2196,7 +2233,7 @@ static void __fastcall MuzzleAimHook(TESObjectREFR* projectile)
 	if (UInt8* node = SceneNode(projectile))
 	{
 		float m[9];
-		((void (__thiscall*)(float*, float, float, float))0x00823930)(m, projectile->rotZ, projectile->rotX, projectile->rotY);
+		((void (__thiscall*)(float*, float, float, float))G(0x00823930, 0x00A59660))(m, projectile->rotZ, projectile->rotX, projectile->rotY);
 		memcpy(node + 0x34, m, sizeof(m));
 	}
 }
@@ -2223,10 +2260,10 @@ static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2
 		float* body = targetNode ? *(float**)(targetNode + 0x20) : nullptr;
 		// A creature is aimed at its sphere's centre whatever the height: a radroach lies under 40 high, and
 		// shots at chest height went over its back (5 on target, none hit, at Butch's mother, 2026-11-24).
-		bool creature = g_playerTarget->baseForm && g_playerTarget->baseForm->typeID == kFormType_Creature;
+		bool creature = g_playerTarget->baseForm && g_playerTarget->baseForm->typeID == kForm_Creature;
 		if (body && (creature ? body[3] > 5 : body[3] > 20 && body[2] > g_shotAim[2])) g_shotAim[2] = body[2];
 		// A thing (CombatShootThing) at the middle of what is drawn: the Brain's jar stands on a pedestal.
-		bool thing = !creature && !(g_playerTarget->baseForm && g_playerTarget->baseForm->typeID == kFormType_NPC);
+		bool thing = !creature && !(g_playerTarget->baseForm && g_playerTarget->baseForm->typeID == kForm_NPC);
 		if (body && thing) memcpy(g_shotAim, body, 12);
 		// And at its spine bone when it has one: a radroach's hit shape is a few units thick, and shots through
 		// the middle of its sphere from above passed it on the bed in Butch's quarters (2026-11-24).
@@ -2252,12 +2289,12 @@ static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2
 	// as the target. Rounds the roll called hits did no harm when the muzzle's line, lower and beside the
 	// chest line the aim check tests, met a ledge's edge first (an alien above the Weapons Lab, 2026-11-26).
 	TESObjectREFR* target = g_playerTarget;
-	if (mine && target && target->baseForm && (target->baseForm->typeID == kFormType_NPC || target->baseForm->typeID == kFormType_Creature) && CombatShotOnTarget())
+	if (mine && target && target->baseForm && (target->baseForm->typeID == kForm_NPC || target->baseForm->typeID == kForm_Creature) && CombatShotOnTarget())
 	{
 		a10 = (UInt32)target;
 		a11 = 1;
 	}
-	void* projectile = ((CreateProjectile_t)0x007C9D80)(form, shooter, a2, a3, x, y, z, heading, pitch, a9, a10, a11, a12, a13, a14, a15);
+	void* projectile = ((CreateProjectile_t)G(0x007C9D80, 0x009BCA60))(form, shooter, a2, a3, x, y, z, heading, pitch, a9, a10, a11, a12, a13, a14, a15);
 	g_steerShot = false;
 	if (mine && projectile && logged++ < 12)
 	{
@@ -2266,7 +2303,7 @@ static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2
 		// What the engine's ray hit: a hitscan round (5.56 and the like) decides its hit at creation, from the
 		// muzzle, before the tracer is pushed out ("starts at" above). Projectile +0xCC = the range left to
 		// the hit, +0x80 = its first impact { ref, point } (layouts from f3_decomp, checked on this exe).
-		UInt8* impact = *(UInt8**)((UInt8*)p + 0x80);
+		UInt8* impact = *(UInt8**)((UInt8*)p + G(0x80, 0x88));
 		TESObjectREFR* struck = impact ? *(TESObjectREFR**)impact : nullptr;
 		float* at = impact ? (float*)(impact + 4) : nullptr;
 		Log("    %s; hit range %.0f, impact on %08lX %s at (%.0f %.0f %.0f)", a11 ? "always hit" : "on its own",
@@ -2288,29 +2325,29 @@ static void __fastcall LosOriginHook(void* query, void*, const float* origin)
 	float eye[3];
 	if (g_iso)
 	{
-		UInt8* p = *(UInt8**)0x0107A104;
-		const float* pos = (const float*)(p + 0x2C);
-		bool sneak = ((bool (__thiscall*)(void*))0x0045C200)(p);
-		float h = sneak ? ((float (__thiscall*)(void*, bool))0x006FB050)(p, true) : ((float (__thiscall*)(void*))0x006FA060)(p);
+		UInt8* p = *(UInt8**)G(0x0107A104, 0x011DEA3C);
+		const float* pos = (const float*)(p + G(0x2C, 0x30));
+		bool sneak = ((bool (__thiscall*)(void*))G(0x0045C200, 0x004997B0))(p);
+		float h = sneak ? ((float (__thiscall*)(void*, bool))G(0x006FB050, 0x008854D0))(p, true) : ((float (__thiscall*)(void*))G(0x006FA060, 0x008BE940))(p);
 		eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2] + h;
 		origin = eye;
 	}
-	((void (__thiscall*)(void*, const float*))0x00469050)(query, origin);
+	((void (__thiscall*)(void*, const float*))G(0x00469050, 0x004A3DA0))(query, origin);
 }
 
 static void InstallProjectileHook()
 {
-	if (*(UInt8*)0x005159F8 == 0xE8 && 0x005159F8 + 5 + *(SInt32*)0x005159F9 == 0x00469050) WriteRelCall(0x005159F8, (UInt32)LosOriginHook);
+	if (*(UInt8*)G(0x005159F8, 0x0059CBDD) == 0xE8 && G(0x005159F8, 0x0059CBDD) + 5 + *(SInt32*)G(0x005159F9, 0x0059CBDE) == G(0x00469050, 0x004A3DA0)) WriteRelCall(G(0x005159F8, 0x0059CBDD), (UInt32)LosOriginHook);
 	else Log("line-of-sight hook NOT installed: unexpected code at 005159F8");
 	// expected: call 007C9D80, and call 007CA1C0
-	if (*(UInt8*)0x004BF017 != 0xE8 || 0x004BF017 + 5 + *(SInt32*)0x004BF018 != 0x007C9D80
-		|| *(UInt8*)0x007CDCA4 != 0xE8 || 0x007CDCA4 + 5 + *(SInt32*)0x007CDCA5 != 0x007CA1C0)
+	if (*(UInt8*)G(0x004BF017, 0x005245BD) != 0xE8 || G(0x004BF017, 0x005245BD) + 5 + *(SInt32*)G(0x004BF018, 0x005245BE) != G(0x007C9D80, 0x009BCA60)
+		|| *(UInt8*)G(0x007CDCA4, 0x009BDE43) != 0xE8 || G(0x007CDCA4, 0x009BDE43) + 5 + *(SInt32*)G(0x007CDCA5, 0x009BDE44) != G(0x007CA1C0, 0x009BD860))
 	{
 		Log("projectile hook NOT installed: unexpected code at 004BF017 or 007CDCA4");
 		return;
 	}
-	WriteRelCall(0x004BF017, (UInt32)CreateProjectileHook);
-	WriteRelCall(0x007CDCA4, (UInt32)MuzzleAimHook);
+	WriteRelCall(G(0x004BF017, 0x005245BD), (UInt32)CreateProjectileHook);
+	WriteRelCall(G(0x007CDCA4, 0x009BDE43), (UInt32)MuzzleAimHook);
 }
 
 // ---- actors in the player's cell (spike S4) ----------------------------------
@@ -2331,12 +2368,12 @@ std::vector<TESObjectREFR*> NearbyActors()
 	auto interior = [](TESObjectCELL* cell) { return (*(UInt32*)((UInt8*)cell + 0x24) & 1) != 0; };
 	bool inside = interior(player->parentCell);
 	int guard = 0;
-	for (Node* node = (Node*)(0x0107C0A0 + 0x80); node && guard < 400 && !IsBadReadPtr(node, 8); node = node->next, ++guard)
+	for (Node* node = (Node*)(G(0x0107C0A0, 0x011E0E80) + 0x80); node && guard < 400 && !IsBadReadPtr(node, 8); node = node->next, ++guard)
 	{
 		TESObjectREFR* ref = node->actor;
 		if (!ref || ref == player || IsBadReadPtr(ref, 0x60) || !ref->baseForm || !ref->parentCell || IsBadReadPtr(ref->parentCell, 0x28)) continue;
 		if (inside ? ref->parentCell != player->parentCell : interior(ref->parentCell)) continue;
-		if (ref->baseForm->typeID == kFormType_NPC || ref->baseForm->typeID == kFormType_Creature)
+		if (ref->baseForm->typeID == kForm_NPC || ref->baseForm->typeID == kForm_Creature)
 			actors.push_back(ref);
 	}
 	auto distance2 = [player](const TESObjectREFR* r) {
@@ -2353,9 +2390,9 @@ std::vector<TESObjectREFR*> NearbyActors()
 // offsets FLOW documents (0x400, 0x408, 0x450). The process pointer is at actor +0x60.
 int AnimAction(TESObjectREFR* actor)
 {
-	void** process = *(void***)((UInt8*)actor + 0x60);
+	void** process = *(void***)((UInt8*)actor + G(0x60, 0x68));
 	if (!process) return -2;
-	return ((SInt16 (__thiscall*)(void*))(*(void***)process)[0x3E0 / 4])(process);
+	return ((SInt16 (__thiscall*)(void*))(*(void***)process)[G(0x3E0, 0x3E4) / 4])(process);
 }
 
 // "!actions N": for N seconds, log every change of animation action for the player and the three
@@ -2397,28 +2434,35 @@ static void TrackTick()
 		std::vector<float>& last = g_trackLast[a];
 		float moved = last.empty() ? 0 : sqrtf((a->posX - last[0]) * (a->posX - last[0]) + (a->posY - last[1]) * (a->posY - last[1]));
 		last = { a->posX, a->posY };
-		sprintf(buf, "%08lX moved %4.0f hp %4.0f  ", a->refID, moved, ((Actor*)a)->avOwner.Fn_03((void*)16));
+		sprintf(buf, "%08lX moved %4.0f hp %4.0f  ", a->refID, moved, ActorValue(a, 16));
 		line += buf;
 	}
 	// ActorValueOwner's 4th virtual (FOSE's Fn_03) returns the current value; 16 is Health.
 	// Checked in game 2026-11-17: it fell as raiders hit the player.
-	Log("  track: %s| player hp %.0f at (%.0f %.0f)", line.c_str(), player->avOwner.Fn_03((void*)16), player->posX, player->posY);
+	Log("  track: %s| player hp %.0f at (%.0f %.0f)", line.c_str(), ActorValue(player, 16), player->posX, player->posY);
 	if (GetTickCount() >= g_trackUntil) g_trackUntil = 0;
 }
+
+// xNVSE's DisableControl also stops the plugin's own TapControl unless it is told to block only the player's
+// presses (mask 1), which is all FOSE's ever blocks: in New Vegas the Attack the plugin pressed never fired
+// (2026-12-18). Appended to every "DisableControl n".
+#define PLAYER_ONLY GN("", " 1")
 
 // Game-side switches isometric mode needs. Console lines, so call from the tick only.
 static void IsoSetup()
 {
 	static const char* lines[] = {
 		"DisableMouse",			// FOSE: the mouse no longer turns the player
-		"DisableControl 4",		// Attack: clicks are orders, the plugin presses Attack itself
-		"DisableControl 12",	// Jump: Space ends the turn
-		"DisableControl 13",	// Toggle POV: first person makes no sense here
-		"DisableControl 6",		// Aim: the right button opens the aimed-shot panel instead
-		"DisableControl 16",	// VATS: the turn-based fight and its aimed shots stand in for it
-		"DisableControl 1",		// Backward, Strafe Left, Strafe Right: S, A and D turn the player to a
-		"DisableControl 2",		// screen direction and walk forward instead (KeyWalk)
-		"DisableControl 3",
+		"DisableControl 4" PLAYER_ONLY,		// Attack: clicks are orders, the plugin presses Attack itself
+		"DisableControl 12" PLAYER_ONLY,	// Jump: Space ends the turn
+#ifndef GAME_NV	// New Vegas will not open the Pip-Boy in third person with it off (seen 2026-12-18); the
+		"DisableControl 13" PLAYER_ONLY,	// Toggle POV: first person makes no sense here
+#endif					// camera goes back to third person by itself after a switch (CameraNodeUpdateHook)
+		"DisableControl 6" PLAYER_ONLY,		// Aim: the right button opens the aimed-shot panel instead
+		"DisableControl 16" PLAYER_ONLY,	// VATS: the turn-based fight and its aimed shots stand in for it
+		"DisableControl 1" PLAYER_ONLY,		// Backward, Strafe Left, Strafe Right: S, A and D turn the player to a
+		"DisableControl 2" PLAYER_ONLY,		// screen direction and walk forward instead (KeyWalk)
+		"DisableControl 3" PLAYER_ONLY,
 		"SetNumericGameSetting fAutoAimMaxDegrees 0",	// auto-aim bends shots toward the camera's idea of a target
 		"SetNumericGameSetting fAutoAimMaxDistance 0",
 		"SetNumericGameSetting fAutoAimScreenPercentage 0",
@@ -2455,8 +2499,8 @@ static int g_numSavedLights = 0;
 // A DirectInput scan code (FOSE's and the Mod Configuration Menu's key numbers; 256 and up are the mouse
 // buttons) as the Windows key code GetAsyncKeyState takes. 0 = no key. Either Alt, Ctrl or Shift will do.
 // shortcut: a US keyboard's key codes, so letters and punctuation follow the US layout, as [Keys] did up to
-// 0.1.5. Asking Windows (MapVirtualKey) would follow the player's layout, but next to GetAsyncKeyState that
-// is what virus scanners take for a keylogger: Nexus quarantined 0.1.6 for it.
+// 0.1.5. Asking Windows (MapVirtualKey) would follow the player's layout; left out since 0.1.6.1, when it was
+// suspected in an antivirus false positive (it was not the cause).
 static int VkFromScan(int scan)
 {
 	static const int mouse[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
@@ -2488,7 +2532,7 @@ static int VkFromScan(int scan)
 // as the player left them unless their own settings changed.
 static void LoadConfig(bool reload = false)
 {
-	std::string path = g_gameDir + "Data\\FOSE\\Plugins\\isometric.ini";
+	std::string path = g_gameDir + PLUGIN_DIR "isometric.ini";
 	auto num = [&](const char* section, const char* key, float fallback) {
 		char buf[32], def[32];
 		sprintf(def, "%g", fallback);
@@ -2515,7 +2559,7 @@ static void LoadConfig(bool reload = false)
 	for (const char* addOn : { "isometric_trimetric.ini", "isometric_square.ini" })
 	{
 		char found[32];
-		GetPrivateProfileStringA("Camera", "View", view, found, sizeof(found), (g_gameDir + "Data\\FOSE\\Plugins\\" + addOn).c_str());
+		GetPrivateProfileStringA("Camera", "View", view, found, sizeof(found), (g_gameDir + PLUGIN_DIR + addOn).c_str());
 		strcpy_s(view, found);
 	}
 	if (_stricmp(view, "Trimetric") == 0)
@@ -2640,7 +2684,7 @@ static UInt32 FindLookImad()
 	{
 		TESForm* sh = LookupFormByID((index << 24) | 0x800);
 		TESForm* im = LookupFormByID((index << 24) | 0x807);
-		if (sh && sh->typeID == kFormType_EffectShader && im && im->typeID == kFormType_ImageSpaceModifier)
+		if (sh && sh->typeID == kForm_EffectShader && im && im->typeID == kForm_ImageSpaceModifier)
 		{
 			g_lookImad = (index << 24) | 0x807;
 			Log("mode: classic look IMAD found (%08X)", g_lookImad);
@@ -2663,7 +2707,7 @@ static void MarkRunning()
 		{
 			TESForm* sh = LookupFormByID((index << 24) | 0x800);
 			TESForm* g = LookupFormByID((index << 24) | 0x808);
-			if (sh && sh->typeID == kFormType_EffectShader && g && g->typeID == kFormType_Global) glob = g;
+			if (sh && sh->typeID == kForm_EffectShader && g && g->typeID == kForm_Global) glob = g;
 		}
 		if (!glob) return;
 		Log("mode: IsoPluginRunning found (%08X)", glob->refID);
@@ -2695,7 +2739,7 @@ static void ApplyLook(bool on)
 static bool ApplyCellSettings(UInt8* cell)
 {
 	RestoreCellLight();
-	UInt8* light = *(UInt8**)(cell + 0x44);
+	UInt8* light = *(UInt8**)(cell + G(0x44, 0x48));
 	bool interior = (*(UInt32*)(cell + 0x24) & 1) && light;
 	if (interior)
 	{
@@ -2719,7 +2763,7 @@ static void WatchConfig()
 	if (GetTickCount() - checkedAt < 1000) return;
 	checkedAt = GetTickCount();
 	WIN32_FILE_ATTRIBUTE_DATA info;
-	if (!GetFileAttributesExA((g_gameDir + "Data\\FOSE\\Plugins\\isometric.ini").c_str(), GetFileExInfoStandard, &info)) return;
+	if (!GetFileAttributesExA((g_gameDir + PLUGIN_DIR "isometric.ini").c_str(), GetFileExInfoStandard, &info)) return;
 	bool first = !written.dwLowDateTime && !written.dwHighDateTime;
 	if (CompareFileTime(&info.ftLastWriteTime, &written) == 0) return;
 	written = info.ftLastWriteTime;
@@ -2730,9 +2774,62 @@ static void WatchConfig()
 	if (g_iso && g_setupCell) ApplyCellSettings((UInt8*)g_setupCell);
 }
 
+// New Vegas lights its houses with fake bounce light: glowing cards along the walls under the ceiling
+// (UshomIntLight01) and light rays at the windows (IndFXLightRays...). With the ceiling cut they showed as glowing
+// lines along every wall top (Goodsprings, 2026-12-18), so indoors they are left out while the mode is on. Put back
+// by form id: a node is cleared only while its reference still has it (the cell's references go with the cell).
+// Window walls carry their light ray as one more shape (NVCraftsmanRmCorInWindowR01B:10, Doc Mitchell's house): the
+// one without flag 0x400000, which lit shapes get once drawn, so it is judged only after a sibling shape has it.
+struct LightCard { UInt32 id; UInt8* root; UInt8* hidden; };
+static std::vector<LightCard> g_lightCards;
+static void LightCards(TESObjectCELL* hideIn)
+{
+#ifdef GAME_NV
+	if (!hideIn)
+	{
+		for (const auto& [id, root, hidden] : g_lightCards)
+			if (TESObjectREFR* ref = (TESObjectREFR*)LookupFormByID(id); ref && SceneNode(ref) == root) *(UInt32*)(hidden + 0x30) &= ~1u;
+		g_lightCards.clear();
+		return;
+	}
+	static DWORD scanned = 0;	// the cell's things get their scene nodes over a few frames after it loads
+	if (GetTickCount() - scanned < 1000) return;
+	scanned = GetTickCount();
+	for (auto it = hideIn->objectList.Begin(); !it.End(); ++it)
+	{
+		UInt8* node = it.Get() ? SceneNode(it.Get()) : nullptr;
+		const char* name = node && !IsBadReadPtr(node, 0x34) ? *(const char**)(node + 8) : nullptr;
+		if (!name || IsBadStringPtrA(name, 64) || (*(UInt32*)(node + 0x30) & 1)) continue;
+		if (strstr(name, "Window"))
+		{
+			UInt8** kids = *(UInt8***)(node + 0xA0);
+			UInt16 count = *(UInt16*)(node + 0xA6);
+			if (!kids || count > 64 || IsBadReadPtr(kids, count * 4)) continue;
+			auto shape = [&](UInt16 i) { return kids[i] && !IsBadReadPtr(kids[i], 0x34) && (*(UInt32*)kids[i] == 0x0109CD44 || *(UInt32*)kids[i] == 0x0109D454); };
+			bool drawn = false;
+			for (UInt16 i = 0; i < count; ++i) drawn |= shape(i) && (*(UInt32*)(kids[i] + 0x30) & 0x400000);
+			for (UInt16 i = 0; drawn && i < count; ++i)
+				if (shape(i) && !(*(UInt32*)(kids[i] + 0x30) & 0x400001))
+				{
+					*(UInt32*)(kids[i] + 0x30) |= 1;
+					g_lightCards.push_back({ it.Get()->refID, node, kids[i] });
+					Log("mode: light card %08X %s:%d left out", it.Get()->refID, name, i);
+				}
+			continue;
+		}
+		if (!strstr(name, "IntLight") && !strstr(name, "FXLightRays")) continue;
+		*(UInt32*)(node + 0x30) |= 1;
+		g_lightCards.push_back({ it.Get()->refID, node, node });
+		Log("mode: light card %08X %s left out", it.Get()->refID, name);
+	}
+#endif
+}
+
 static void SetupForCell(PlayerCharacter* player)
 {
 	UInt8* cell = (UInt8*)player->parentCell;
+	if (cell != g_setupCell) LightCards(nullptr);
+	if (cell && (*(UInt32*)(cell + 0x24) & 1)) LightCards(player->parentCell);
 	if (cell == g_setupCell) return;
 	static bool wasInterior = false;
 	bool border = g_setupCell && !wasInterior && !(*(UInt32*)(cell + 0x24) & 1);
@@ -2771,7 +2868,7 @@ static void IsoOn(PlayerCharacter* player)
 	g_lockKeys = false;
 	// The engine's own first/third-person switch (found with "!watchplayer 5A8": it writes the
 	// wanted-state byte at +0x5AA; the camera update then sets bThirdPerson). 0 = third person.
-	((bool (__thiscall*)(PlayerCharacter*, char))0x00775430)(player, 0);
+	((bool (__thiscall*)(PlayerCharacter*, char))G(0x00775430, 0x00950110))(player, 0);
 	Log("mode: on");
 }
 
@@ -2799,7 +2896,7 @@ static void HideLandLod(bool hide)
 		hidden = nullptr;
 		return;
 	}
-	UInt8* lod = ChildNamed(ChildNamed(*(UInt8**)0x0116EFB8, "LODRoot"), "LandLOD");
+	UInt8* lod = ChildNamed(ChildNamed(*(UInt8**)G(0x0116EFB8, 0x011F91C8), "LODRoot"), "LandLOD");
 	if (!lod || (*(UInt32*)(lod + 0x30) & 1)) return;	// gone, or already left out (by the mode, or by the game)
 	*(UInt32*)(lod + 0x30) |= 1;
 	if (lod != hidden) Log("mode: terrain LOD left out of the drawing");
@@ -2816,6 +2913,7 @@ static void IsoOff(PlayerCharacter* player)
 	float none[3] = {};
 	OccludersUpdate(nullptr, none, false);	// draw everything again
 	HideLandLod(false);
+	LightCards(nullptr);
 	RoofCut(false);
 	g_wantForward = false;
 	if (g_forwardHeld)
@@ -2824,10 +2922,10 @@ static void IsoOff(PlayerCharacter* player)
 		RunConsoleLine("ReleaseKey 17");
 	}
 	g_iso = false;
-	UInt8* hud = *(UInt8**)0x010762B4;
+	UInt8* hud = *(UInt8**)G(0x010762B4, 0x011D96C0);
 	Tile* crosshair = hud ? *(Tile**)(hud + 0x12C) : nullptr;
 	if (crosshair) CALL_MEMBER_FN(crosshair, SetFloatValue)(0xFA3, 1.0f, true);
-	if (player) ((bool (__thiscall*)(PlayerCharacter*, char))0x00775430)(player, 1);	// 1 = first person
+	if (player) ((bool (__thiscall*)(PlayerCharacter*, char))G(0x00775430, 0x00950110))(player, 1);	// 1 = first person
 	if (UInt8* camera = WorldCamera())
 		if (g_haveSavedFrustum) memcpy(camera + 0xDC, g_savedFrustum, sizeof(g_savedFrustum));
 	g_setupCell = nullptr;
@@ -2887,7 +2985,7 @@ static void ShadowFade(bool iso)
 static void BoneLod(bool iso)
 {
 	static SInt32 was = 0;
-	SInt32* mult = (SInt32*)0x00F5E38C;
+	SInt32* mult = (SInt32*)G(0x00F5E38C, 0x011CCF8C);
 	if (iso && !was) { was = *mult; *mult = was * 100; Log("actors: bone LOD multiplier %ld while the mode is on (was %ld)", *mult, was); }
 	else if (!iso && was) { *mult = was; was = 0; }
 }
@@ -2929,7 +3027,17 @@ static void ModeTick()
 	{
 		introChecked = GetTickCount();
 		bool now = false;
-		for (UInt32 quest : { 0x0001F388u, 0x00014E83u, 0x00014E84u, 0x00014E85u })
+		// New Vegas: VCG01, Doc Mitchell's house; it stops itself at the door (stage 200). VCG00 is an unused
+		// older opening that VCG01 stops at once; VCG02, Sunny Smiles's tutorial outside, plays isometric.
+		// Tale of Two Wastelands has both openings: Fallout 3's CG00 to CG03 as well (two kept FalloutNV.esm's own
+		// numbers, the leftover copies New Vegas still carries; two are in TTW's Fallout3.esm).
+#ifdef GAME_NV
+		std::vector<UInt32> quests = { 0x00104C1Cu };
+		if (UInt32 fo3 = Fo3Index(); fo3 != 0xFF) quests.insert(quests.end(), { 0x0001F388u, fo3 << 24 | 0x014E83u, 0x00014E84u, fo3 << 24 | 0x014E85u });
+#else
+		std::vector<UInt32> quests = { 0x0001F388u, 0x00014E83u, 0x00014E84u, 0x00014E85u };
+#endif
+		for (UInt32 quest : quests)
 			if (TESForm* form = LookupFormByID(quest)) now = now || Condition("GetQuestRunning", player, form) != 0;
 		if (now != g_introRunning) Log("mode: the game's opening %s", now ? "is running: the mode waits" : "is over");
 		g_introRunning = now;
@@ -3034,11 +3142,31 @@ static void DebugCommand(const char* command)
 		HudDumpTree();
 	else if (!strcmp(command, "cursor"))	// where the game holds its own pointer: the drawn node (menu units from the middle) and the tested point (pixels)
 	{
-		UInt8* manager = *(UInt8**)0x01075B24;
+		UInt8* manager = *(UInt8**)G(0x01075B24, 0x011D8A80);
 		UInt8* tile = manager ? *(UInt8**)(manager + 0x28) : nullptr;
 		UInt8* node = tile ? *(UInt8**)(tile + 0x2C) : nullptr;
 		if (node) Log("  cursor: node (%.1f %.1f %.1f), manager units (%.1f %.1f), tested pixel (%.1f %.1f) of %d x %d", *(float*)(node + 0x58), *(float*)(node + 0x5C), *(float*)(node + 0x60),
-			*(float*)(manager + 0x2C), *(float*)(manager + 0x34), *(float*)(manager + 0x38), *(float*)(manager + 0x40), *(int*)0x00F4CC4C, *(int*)0x00F4CC50);
+			*(float*)(manager + 0x2C), *(float*)(manager + 0x34), *(float*)(manager + 0x38), *(float*)(manager + 0x40), *(int*)G(0x00F4CC4C, 0x0118947C), *(int*)G(0x00F4CC50, 0x01189480));
+	}
+	else if (!strcmp(command, "borderless"))
+	{
+		// Tests only: the game windowed at the screen's size without its frame. New Vegas's exclusive full
+		// screen never came back from a device lost to a focus change (its loop waits for it, 2026-12-18).
+		LONG style = GetWindowLongA(g_hwnd, GWL_STYLE);
+		SetWindowLongA(g_hwnd, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+		SetWindowPos(g_hwnd, HWND_TOP, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+		Log("  borderless: %d x %d", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+	}
+	else if (!strcmp(command, "menumusicoff"))
+	{
+		// Tests only: a save loaded by a console line at the main menu keeps New Vegas's title music playing (the
+		// user heard it, 2026-12-18); the start menu stops it only when it loads a game itself. As its
+		// destructor (0x007CB5B0) does: FalloutAudio::SetMainMenuMusic(false), FadeOutMedia(2000 ms, 0).
+#ifdef GAME_NV
+		((void (__cdecl*)(bool))0x00761460)(false);
+		((void (__cdecl*)(int, int))0x00830680)(2000, 0);
+		Log("  menumusicoff: title music faded out");
+#endif
 	}
 	else if (!strcmp(command, "keepactive"))
 	{
@@ -3055,7 +3183,7 @@ static void DebugCommand(const char* command)
 	{
 		// Test helper: unlock every door in the cell.
 		for (auto it = player->parentCell->objectList.Begin(); !it.End(); ++it)
-			if (it.Get() && it.Get()->baseForm && it.Get()->baseForm->typeID == kFormType_Door)
+			if (it.Get() && it.Get()->baseForm && it.Get()->baseForm->typeID == kForm_Door)
 				RunConsoleLine("Unlock", it.Get());
 	}
 	else if (!strcmp(command, "navsave") && player)
@@ -3070,7 +3198,7 @@ static void DebugCommand(const char* command)
 	else if (!strcmp(command, "navdump") && player && player->parentCell)
 	{
 		// Raw look at the cell's navmesh objects, to work out where things are kept.
-		UInt32* holder = *(UInt32**)((UInt8*)player->parentCell + 0x60);
+		UInt32* holder = *(UInt32**)((UInt8*)player->parentCell + G(0x60, 0x64));
 		if (holder && !IsBadReadPtr(holder, 12) && holder[1] && !IsBadReadPtr((void*)holder[1], holder[2] * 4))
 			for (UInt32 m = 0; m < holder[2] && m < 12; ++m)
 			{
@@ -3144,7 +3272,7 @@ static void DebugCommand(const char* command)
 		// nodes { next, ?, room }; room +0xAC = multibound, its +0x0C = shape: cull result +0x08, then for a
 		// box the centre and half extents; layouts from f3_decomp and the reset function 0x00436B40), and
 		// whether the player and the camera are inside each.
-		UInt8* scene = *(UInt8**)0x0116EFB8;
+		UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 		UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
 		Log("  rooms: graph %p, %lu room(s); camera (%.0f %.0f %.0f), player (%.0f %.0f %.0f)", graph, graph ? *(UInt32*)(graph + 0x28) : 0, g_isoCamPos[0], g_isoCamPos[1], g_isoCamPos[2], player->posX, player->posY, player->posZ);
 		int shown = 0;
@@ -3168,11 +3296,11 @@ static void DebugCommand(const char* command)
 		// its frustum (+0xAC: ready +0x00, count +0x28, skip-root +0xA0).
 		// With each portal's test against the whole view (0x00AA7E80 on a frustum made from the world camera),
 		// and the portal's quad as the test reads it (0x00A9DE50: 12 floats).
-		UInt8* whole = (UInt8*)((void* (__thiscall*)(void*, UInt32))0x0086B930)((void*)0x01090A78, 0xA4);
+		UInt8* whole = (UInt8*)((void* (__thiscall*)(void*, UInt32))G(0x0086B930, 0x00AA3E40))((void*)G(0x01090A78, 0x011F6238), 0xA4);
 		if (whole)
 		{
-			((void* (__thiscall*)(void*))0x00AA8410)(whole);
-			((void (__thiscall*)(void*, void*))0x00AA7C50)(whole, WorldCamera());
+			((void* (__thiscall*)(void*))G(0x00AA8410, 0x00C47660))(whole);
+			((void (__thiscall*)(void*, void*))G(0x00AA7C50, 0x00C47980))(whole, WorldCamera());
 			const float* pl = (const float*)(whole + 0x30);
 			Log("  portals: whole view eye (%.0f %.0f %.0f), plane mask %lX", *(float*)(whole + 0x94), *(float*)(whole + 0x98), *(float*)(whole + 0x9C), *(UInt32*)(whole + 0x90));
 			for (int i = 0; i < 6; ++i) Log("  portals: plane %d (%.3f %.3f %.3f) %.0f", i, pl[i * 4], pl[i * 4 + 1], pl[i * 4 + 2], pl[i * 4 + 3]);
@@ -3188,8 +3316,8 @@ static void DebugCommand(const char* command)
 				if (whole)
 				{
 					float q[12];
-					((void (__thiscall*)(void*, float*))0x00A9DE50)(p, q);
-					bool in = ((bool (__thiscall*)(void*, void*))0x00AA7E80)(whole, p);
+					((void (__thiscall*)(void*, float*))G(0x00A9DE50, 0x00C35C10))(p, q);
+					bool in = ((bool (__thiscall*)(void*, void*))G(0x00AA7E80, 0x00C49560))(whole, p);
 					Log("  portal %p: whole-view test %d; quad %.0f %.0f %.0f | %.0f %.0f %.0f | %.0f %.0f %.0f | %.0f %.0f %.0f", p, in,
 						q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]);
 				}
@@ -3206,8 +3334,8 @@ static void DebugCommand(const char* command)
 		});
 		if (whole)
 		{
-			((void (__thiscall*)(void*))0x00AA8280)(whole);
-			((void (__thiscall*)(void*, void*))0x0086BA60)((void*)0x01090A78, whole);
+			((void (__thiscall*)(void*))G(0x00AA8280, 0x00C47770))(whole);
+			((void (__thiscall*)(void*, void*))G(0x0086BA60, 0x00AA4060))((void*)G(0x01090A78, 0x011F6238), whole);
 		}
 	}
 	else if (!strcmp(command, "pick") && player)
@@ -3266,12 +3394,12 @@ static void DebugCommand(const char* command)
 		// Debug: the player's draw state and the cell's light as the mode left it, then the next 16 camera set-ups.
 		UInt8* node = SceneNode(player);
 		UInt8* cell = (UInt8*)player->parentCell;
-		UInt8* light = cell ? *(UInt8**)(cell + 0x44) : nullptr;
+		UInt8* light = cell ? *(UInt8**)(cell + G(0x44, 0x48)) : nullptr;
 		Log("  camdbg: third person %d, player node %p flags %lX fade %.2f, cell %08lX flags %lX", player->bThirdPerson, node,
 			node ? *(UInt32*)(node + 0x30) : 0, node ? *(float*)(node + 0xB4) : -1, cell ? ((TESForm*)cell)->refID : 0, cell ? *(UInt32*)(cell + 0x24) : 0);
 		Log("  camdbg: %d blended draw(s) kept from writing depth since the last look", g_ghostDraws);
 		// The sky (Sky* at 0x0107A0E8; ButcherPeteFOSE's layout): its mode at +0xF8 (1 interior, 3 full), flags +0x118, colours +0x3C.
-		if (UInt8* sky = *(UInt8**)0x0107A0E8)
+		if (UInt8* sky = *(UInt8**)G(0x0107A0E8, 0x011DEA20))
 		{
 			float* c = (float*)(sky + 0x3C);
 			Log("  camdbg: sky fog %.0f to %.0f, height %.0f, power %.2f; fog colour %.2f %.2f %.2f", *(float*)(sky + 0xD4), *(float*)(sky + 0xD8), *(float*)(sky + 0xE4), *(float*)(sky + 0xE8), c[3], c[4], c[5]);
@@ -3281,14 +3409,14 @@ static void DebugCommand(const char* command)
 		g_ghostDraws = 0;
 		// The engine's distance fade: the node's near and far distances squared, its kind (+0xC4), and the table of multipliers by kind (0x01067AF4).
 		if (node) Log("  camdbg: player fade node near2 %.0f far2 %.0f last %.2f current %.2f kind %ld; multipliers %.1f %.1f %.1f %.1f %.1f %.1f %.1f", *(float*)(node + 0xAC), *(float*)(node + 0xB0),
-			*(float*)(node + 0xB4), *(float*)(node + 0xB8), *(SInt32*)(node + 0xC4), ((float*)0x01067AF4)[0], ((float*)0x01067AF4)[1], ((float*)0x01067AF4)[2], ((float*)0x01067AF4)[3],
-			((float*)0x01067AF4)[4], ((float*)0x01067AF4)[5], ((float*)0x01067AF4)[6]);
+			*(float*)(node + 0xB4), *(float*)(node + 0xB8), *(SInt32*)(node + 0xC4), ((float*)G(0x01067AF4, 0x011AD7B8))[0], ((float*)G(0x01067AF4, 0x011AD7B8))[1], ((float*)G(0x01067AF4, 0x011AD7B8))[2], ((float*)G(0x01067AF4, 0x011AD7B8))[3],
+			((float*)G(0x01067AF4, 0x011AD7B8))[4], ((float*)G(0x01067AF4, 0x011AD7B8))[5], ((float*)G(0x01067AF4, 0x011AD7B8))[6]);
 		if (light) Log("  camdbg: cell light ambient %d %d %d, fog colour %d %d %d, fog %.0f to %.0f", light[0], light[1], light[2],
 			light[8], light[9], light[10], *(float*)(light + 12), *(float*)(light + 16));
 		// The fog the shaders use: the engine's fog property (0x00ADB920 returns it for the index in the byte
 		// at 0x0116EFB4; start and end at +0x2C and +0x30: BSFogProperty in f3_decomp).
-		UInt8* fog = (UInt8*)((void* (__cdecl*)(int))0x00ADB920)(*(UInt8*)0x0116EFB4);
-		if (fog && !IsBadReadPtr(fog, 0x60)) Log("  camdbg: fog property %p index %d: start %.0f end %.0f, +34 %.0f +38 %.0f", fog, *(UInt8*)0x0116EFB4,
+		UInt8* fog = (UInt8*)((void* (__cdecl*)(int))G(0x00ADB920, 0x00B55520))(*(UInt8*)G(0x0116EFB4, 0x011F91C4));
+		if (fog && !IsBadReadPtr(fog, 0x60)) Log("  camdbg: fog property %p index %d: start %.0f end %.0f, +34 %.0f +38 %.0f", fog, *(UInt8*)G(0x0116EFB4, 0x011F91C4),
 			*(float*)(fog + 0x2C), *(float*)(fog + 0x30), *(float*)(fog + 0x34), *(float*)(fog + 0x38));
 		g_camDebug = 16;
 	}
@@ -3342,6 +3470,24 @@ static void DebugCommand(const char* command)
 		if (sscanf(command + 5, "%63s %lx %lx", name, &refId, &argId) >= 1)
 			Log("  cond %s %08lX %08lX = %g", name, refId, argId, Condition(name, refId ? (TESObjectREFR*)LookupFormByID(refId) : nullptr, argId ? LookupFormByID(argId) : nullptr));
 	}
+	else if (sscanf(command, "shapeinfo %lx", &offset) == 1)
+	{
+		// Debug: each object under a thing's scene node: vtable, name and flags (shapes are New Vegas's NiTriShape and
+		// NiTriStrips vtables, 0x0109CD44 and 0x0109D454). Which of a window wall's shapes glows?
+		std::function<void(UInt8*, int)> walk = [&](UInt8* o, int depth) {
+			if (!o || depth > 6 || IsBadReadPtr(o, 0xC0)) return;
+			UInt32 vtable = *(UInt32*)o;
+			const char* name = *(const char**)(o + 8);
+			bool shape = vtable == 0x0109CD44 || vtable == 0x0109D454;
+			Log("  shapeinfo %*s%08lX '%s' flags %lX", depth * 2, "", vtable, name && !IsBadStringPtrA(name, 64) ? name : "?", *(UInt32*)(o + 0x30));
+			UInt8** children = shape ? nullptr : *(UInt8***)(o + 0xA0);
+			UInt16 count = *(UInt16*)(o + 0xA6);
+			if (children && count < 256 && !IsBadReadPtr(children, count * 4))
+				for (UInt16 i = 0; i < count; ++i) walk(children[i], depth + 1);
+		};
+		TESForm* form = LookupFormByID(offset);
+		walk(form ? SceneNode((TESObjectREFR*)form) : nullptr, 0);
+	}
 	else if (sscanf(command, "shapes %lx", &offset) == 1)
 	{
 		// Debug: where each drawn shape of a thing is on the screen (its bound's centre): keys of a keypad that share one position.
@@ -3383,11 +3529,11 @@ static void DebugCommand(const char* command)
 			UInt8** children = *(UInt8***)(node + 0xA0);
 			for (UInt16 i = 0; children && i < n && i < 40 && depth < 2; ++i) dump(children[i], depth + 1);
 		};
-		dump(*(UInt8**)0x0116EFB8, 0);
+		dump(*(UInt8**)G(0x0116EFB8, 0x011F91C8), 0);
 	}
 	else if (!strncmp(command, "cull ", 5))	// debug: "cull <name>" toggles "left out" on a node of that name two levels under the scene root
 	{
-		UInt8* root = *(UInt8**)0x0116EFB8;
+		UInt8* root = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 		UInt8* node = ChildNamed(root, command + 5);
 		for (UInt16 i = 0, n = root ? *(UInt16*)(root + 0xA6) : 0; !node && i < n; ++i) node = ChildNamed((*(UInt8***)(root + 0xA0))[i], command + 5);
 		if (node) { *(UInt32*)(node + 0x30) ^= 1; Log("  cull: %s now %s", command + 5, *(UInt32*)(node + 0x30) & 1 ? "left out" : "drawn"); }
@@ -3395,7 +3541,7 @@ static void DebugCommand(const char* command)
 	}
 	else if (!strncmp(command, "cullidx ", 8))	// debug: "cullidx <n>" toggles "left out" on ObjectLODRoot's child n
 	{
-		UInt8* lod = ChildNamed(*(UInt8**)0x0116EFB8, "ObjectLODRoot");
+		UInt8* lod = ChildNamed(*(UInt8**)G(0x0116EFB8, 0x011F91C8), "ObjectLODRoot");
 		int i = atoi(command + 8);
 		UInt8* node = lod && i >= 0 && i < *(UInt16*)(lod + 0xA6) ? (*(UInt8***)(lod + 0xA0))[i] : nullptr;
 		if (node && !IsBadReadPtr(node, 0x34)) { *(UInt32*)(node + 0x30) ^= 1; Log("  cullidx: %d (%p) now %s", i, node, *(UInt32*)(node + 0x30) & 1 ? "left out" : "drawn"); }
@@ -3478,7 +3624,7 @@ static void DebugCommand(const char* command)
 		if (strstr(command, "list"))
 		{
 			// The scene's occluders (portal graph +0x08: a list { head, tail, count } of nodes { next, ?, occluder }).
-			UInt8* scene = *(UInt8**)0x0116EFB8;
+			UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 			UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
 			if (graph && !IsBadReadPtr(graph, 0x30))
 			{
@@ -3551,7 +3697,7 @@ static void DebugCommand(const char* command)
 		// Layout from ButcherPeteFOSE: cell flags +0x24 (bit 0 = interior), lighting data pointer +0x44
 		// (ambient RGBA, directional RGBA, fog RGBA, fog near, fog far).
 		UInt8* cell = (UInt8*)player->parentCell;
-		UInt8* light = *(UInt8**)(cell + 0x44);
+		UInt8* light = *(UInt8**)(cell + G(0x44, 0x48));
 		int r, g, b;
 		float fogNear, fogFar;
 		if ((*(UInt32*)(cell + 0x24) & 1) && light && sscanf(command + 10, "%d %d %d %f %f", &r, &g, &b, &fogNear, &fogFar) == 5)
@@ -3604,7 +3750,7 @@ static void DebugCommand(const char* command)
 	else if (sscanf(command, "watchroom %d", &seconds) == 1 && player)
 	{
 		// Which code writes the cull result of the room the player is in? (layouts: see "!rooms")
-		UInt8* scene = *(UInt8**)0x0116EFB8;
+		UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 		UInt8* graph = scene ? *(UInt8**)(scene + 0x1E0) : nullptr;
 		int guard = 0;
 		for (UInt8** node = graph ? *(UInt8***)(graph + 0x20) : nullptr; node && guard < 500 && !IsBadReadPtr(node, 12); node = (UInt8**)node[0], ++guard)
@@ -3654,11 +3800,11 @@ static void DebugCommand(const char* command)
 
 float ActorValue(TESObjectREFR* actor, UInt32 code)
 {
-	return ((Actor*)actor)->avOwner.Fn_03((void*)code);	// current value; checked in game for Health (16)
+	return ((Actor*)actor)->avOwner.Fn_03(G((void*)code, code));	// current value; checked in game for Health (16)
 }
 
 // The game's own condition functions, called through FOSE's command table by script name.
-static FOSECommandTableInterface* g_commands = nullptr;
+static GN(FOSECommandTableInterface, NVSECommandTableInterface)* g_commands = nullptr;
 double Condition(const char* name, TESObjectREFR* ref, void* arg)
 {
 	static std::map<std::string, const CommandInfo*> cache;
@@ -3685,7 +3831,7 @@ static void AutoexecTick()
 		if (!InterfaceManager::GetSingleton() || !InterfaceManager::GetMenuByType(kMenuType_Start))
 			return;
 		g_autoexecOpened = true;
-		g_autoexec = fopen((g_gameDir + "Data\\FOSE\\Plugins\\isometric_autoexec.txt").c_str(), "r");
+		g_autoexec = fopen((g_gameDir + PLUGIN_DIR "isometric_autoexec.txt").c_str(), "r");
 		Log("main menu reached; autoexec %s", g_autoexec ? "found" : "not present");
 		g_autoexecResumeAt = GetTickCount() + 1000;
 	}
@@ -3694,7 +3840,7 @@ static void AutoexecTick()
 	if (!g_autoexec)
 	{
 		// More lines for a game that is running (tools/more.sh): isometric_more.txt is taken and run the same way.
-		std::string more = g_gameDir + "Data\\FOSE\\Plugins\\isometric_more.txt", taken = more + ".run";
+		std::string more = g_gameDir + PLUGIN_DIR "isometric_more.txt", taken = more + ".run";
 		g_autoexecResumeAt = GetTickCount() + 500;
 		remove(taken.c_str());
 		if (rename(more.c_str(), taken.c_str()) || !(g_autoexec = fopen(taken.c_str(), "r")))
@@ -3807,7 +3953,7 @@ static void Tick()
 	// never looks at: the screen went blank. With the game's own setting "bUsePipboyMode:Pipboy" off
 	// (its value byte is at 0x01077610, found through the name string) they are plain panels over the
 	// view, but then the HUD and every other menu stop drawing. So it is off only while a page is open.
-	static const UInt8 pipboyModeDefault = *(UInt8*)0x01077610;
+	static const UInt8 pipboyModeDefault = *(UInt8*)G(0x01077610, 0x011DB2D0);
 	bool page = MenuVisible(kMenuType_Inventory) || MenuVisible(kMenuType_Stats) || MenuVisible(kMenuType_Map)
 		|| MenuVisible(kMenuType_Repair);	// the game's own list of Pip-Boy pages (0x0061EAD0)
 	// A message box over a page (fast travel's "Do you want to travel to ...?") is not drawn while the
@@ -3840,11 +3986,11 @@ static void Tick()
 		g_lockKeys = wantLockKeys;
 		if (g_lockKeys || g_iso)
 			for (const char* line : g_lockKeys ? std::initializer_list<const char*>{ "EnableControl 1", "EnableControl 2", "EnableControl 3" }
-				: std::initializer_list<const char*>{ "DisableControl 1", "DisableControl 2", "DisableControl 3" })
+				: std::initializer_list<const char*>{ "DisableControl 1" PLAYER_ONLY, "DisableControl 2" PLAYER_ONLY, "DisableControl 3" PLAYER_ONLY })
 				RunConsoleLine(line);
 		Log("lock: torque keys %s", g_lockKeys ? "given back" : "taken again");
 	}
-	*(UInt8*)0x01077610 = g_flatPipboy ? 0 : pipboyModeDefault;
+	*(UInt8*)G(0x01077610, 0x011DB2D0) = g_flatPipboy ? 0 : pipboyModeDefault;
 	// World map clicks: the map fast-travels only if its picture did not move between the button going
 	// down and coming up (MapMenu click handler 0x00667730, case 0x16: picture x, y against +0x110,
 	// +0x114). Its own press handler (0x0065D280), which stores them, is not reached on the flat page,
@@ -3854,13 +4000,13 @@ static void Tick()
 	if (mapPress && !mapPressWas)
 	{
 		UInt8* menu = (UInt8*)InterfaceManager::GetMenuByType(kMenuType_Map);
-		Tile* picture = menu ? FindTile((Tile*)((Menu*)menu)->tileMenu, "MM_WorldMap_ParentImage", 0) : nullptr;
+		Tile* picture = menu ? FindTile((Tile*)((Menu*)menu)->GN(tileMenu, tile), "MM_WorldMap_ParentImage", 0) : nullptr;
 		Tile::Value* x = picture ? picture->GetValue(kTileValue_x) : nullptr;
 		Tile::Value* y = picture ? picture->GetValue(kTileValue_y) : nullptr;
 		if (x && y)
 		{
-			*(float*)(menu + 0x110) = x->num;
-			*(float*)(menu + 0x114) = y->num;
+			*(float*)(menu + G(0x110, 0x120)) = x->num;
+			*(float*)(menu + G(0x114, 0x124)) = y->num;
 		}
 	}
 	// The flat page's click never reaches the map's travel step either: on the release, over a marker
@@ -3870,15 +4016,15 @@ static void Tick()
 	if (!mapPress && mapPressWas && !MenuVisible(kMenuType_Message))
 	{
 		UInt8* menu = (UInt8*)InterfaceManager::GetMenuByType(kMenuType_Map);
-		Tile* picture = menu ? FindTile((Tile*)((Menu*)menu)->tileMenu, "MM_WorldMap_ParentImage", 0) : nullptr;
+		Tile* picture = menu ? FindTile((Tile*)((Menu*)menu)->GN(tileMenu, tile), "MM_WorldMap_ParentImage", 0) : nullptr;
 		Tile::Value* x = picture ? picture->GetValue(kTileValue_x) : nullptr;
 		Tile::Value* y = picture ? picture->GetValue(kTileValue_y) : nullptr;
-		if (x && y && *(UInt32*)(menu + 0x70) == 0x1D && *(UInt32*)(menu + 0xC4)
-			&& x->num == *(float*)(menu + 0x110) && y->num == *(float*)(menu + 0x114))
+		if (x && y && *(UInt32*)(menu + G(0x70, 0x80)) == G(0x1D, 0x21) && *(UInt32*)(menu + G(0xC4, 0xD4))
+			&& x->num == *(float*)(menu + G(0x110, 0x120)) && y->num == *(float*)(menu + G(0x114, 0x124)))
 		{
-			Log("map: travel asked for marker %08X", *(UInt32*)(menu + 0xC4));
+			Log("map: travel asked for marker %08X", *(UInt32*)(menu + G(0xC4, 0xD4)));
 			// The second argument is the hovered marker's tile, as the game's own click passes it (case 4).
-			((void (__thiscall*)(void*, UInt32, void*))0x00667730)(menu, 0x16, *(void**)(menu + 0xC4));
+			((void (__thiscall*)(void*, UInt32, void*))G(0x00667730, 0x00796FD0))(menu, G(0x16, 0x1A), *(void**)(menu + G(0xC4, 0xD4)));
 		}
 	}
 	mapPressWas = mapPress;
@@ -3894,7 +4040,7 @@ static void Tick()
 		if (Menu* items = (Menu*)InterfaceManager::GetMenuByType(kMenuType_Inventory))
 		{
 			Log("drop: right button on the items page");	// vtable slot 3 (+0xC): HandleClick
-			((void (__thiscall*)(Menu*, UInt32, Tile*))(*(void***)items)[3])(items, 7, FindTile((Tile*)items->tileMenu, "IM_DropButton", 6));
+			((void (__thiscall*)(Menu*, UInt32, Tile*))(*(void***)items)[3])(items, 7, FindTile((Tile*)items->GN(tileMenu, tile), "IM_DropButton", 6));
 		}
 	dropPressWas = dropPress;
 
@@ -3927,7 +4073,7 @@ static void Tick()
 	// "DisableControl 4" (Attack) takes the left mouse button away from the game, menus included:
 	// nothing in a menu could be clicked. So it is lifted while a menu is open.
 	bool blockAttack = !MenuMode();
-	if (g_iso && blockAttack != g_attackBlocked) RunConsoleLine(blockAttack ? "DisableControl 4" : "EnableControl 4");
+	if (g_iso && blockAttack != g_attackBlocked) RunConsoleLine(blockAttack ? "DisableControl 4" PLAYER_ONLY : "EnableControl 4");
 	g_attackBlocked = blockAttack;
 	bool wantCursor = g_iso && g_isoOrthoWidth > 0 && (!MenuMode() || (g_pointerMenu && !g_gameCursorShown));	// other menus draw their own cursor
 	CURSORINFO info = { sizeof(info) };
@@ -3952,11 +4098,15 @@ static void Tick()
 		// The game's menu mode (0x00619160) is the interface manager's +0xC not 1, or the object at 0x0107A81C
 		// (its update at 0x006F3F70, switched on by the byte at 0x0107A820) busy: +0x34 = -1 and one of +8, +9,
 		// +0x38. A pause after attacks took the pointer with no menu open (user, 2026-12-16): which of them.
-		UInt8* manager = *(UInt8**)0x01075B24;
+		UInt8* manager = *(UInt8**)G(0x01075B24, 0x011D8A80);
+#ifdef GAME_NV
+		Log("cursor:   menu mode %d: interface +0xC %d", (int)MenuMode(), manager ? *(int*)(manager + 0xC) : -99);	// no such second object in New Vegas
+#else
 		UInt8* other = *(UInt8**)0x0107A81C;
 		Log("cursor:   menu mode %d: interface +0xC %d; 0x0107A820 %d, object %p%s", (int)MenuMode(), manager ? *(int*)(manager + 0xC) : -99,
 			*(UInt8*)0x0107A820, other, other ? "" : " (none)");
 		if (other) Log("cursor:   object +8 %d +9 %d +0x34 %d +0x38 %d; window in front %d", other[8], other[9], *(int*)(other + 0x34), other[0x38], GetForegroundWindow() == g_hwnd);
+#endif
 	}
 	// shortcut: Forward is held through FOSE's HoldKey script command (scancode 17 = W), which
 	// assumes the default binding. Call the engine's movement input directly in Phase 2.
@@ -3986,7 +4136,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	}
 	if (msg == WM_MOUSEWHEEL && g_iso && g_isoBaseWidth > 0 && !MenuMode())
 	{
-		UInt8* input = *(UInt8**)0x011795C4;
+		UInt8* input = *(UInt8**)G(0x011795C4, 0x011F35CC);
 		bool hasDiMouse = input && !IsBadReadPtr(input + 0x30, 4) && *(void**)(input + 0x30) != nullptr;
 		if (!hasDiMouse)
 		{
@@ -4104,16 +4254,29 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID processEnding)
 // ---- FOSE entry points -------------------------------------------------------
 extern "C" {
 
-__declspec(dllexport) bool FOSEPlugin_Query(const FOSEInterface* fose, PluginInfo* info)
+// One build per game: FOSE's entry points for Fallout 3 1.7.0.3, xNVSE's for New Vegas 1.4.0.525.
+#ifdef GAME_NV
+#define SE_INTERFACE NVSEInterface
+#define SE_PLUGIN(name) NVSEPlugin_##name
+#define SE_VERSION nvseVersion
+#define SE_RUNTIME RUNTIME_VERSION
+#else
+#define SE_INTERFACE FOSEInterface
+#define SE_PLUGIN(name) FOSEPlugin_##name
+#define SE_VERSION foseVersion
+#define SE_RUNTIME FALLOUT_VERSION
+#endif
+
+__declspec(dllexport) bool SE_PLUGIN(Query)(const SE_INTERFACE* se, PluginInfo* info)
 {
 	info->infoVersion = PluginInfo::kInfoVersion;
 	info->name = "isometric";
 	info->version = kPluginVersion;
 	// Every engine address in this plugin is for this one exe build.
-	return !fose->isEditor && fose->runtimeVersion == FALLOUT_VERSION;
+	return !se->isEditor && se->runtimeVersion == SE_RUNTIME;
 }
 
-__declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* fose)
+__declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 {
 	// The game folder from the exe's own path: FOSEInterface::GetRuntimeDirectory came with FOSE 1.3, and on
 	// an older FOSE that slot is past the end of its interface, so the call crashed inside Load ("disabled,
@@ -4122,14 +4285,14 @@ __declspec(dllexport) bool FOSEPlugin_Load(const FOSEInterface* fose)
 	GetModuleFileNameA(nullptr, exe, MAX_PATH);
 	g_gameDir.assign(exe, strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe);
 	g_log = fopen((g_gameDir + "isometric.log").c_str(), "w");
-	Log("isometric v%lu loaded; fose %08lX runtime %08lX imagebase %p",
-		kPluginVersion, fose->foseVersion, fose->runtimeVersion, GetModuleHandle(nullptr));
+	Log("isometric v%lu loaded (%s); script extender %08lX runtime %08lX imagebase %p",
+		kPluginVersion, G("Fallout 3", "New Vegas"), se->SE_VERSION, se->runtimeVersion, GetModuleHandle(nullptr));
 
 	AddVectoredExceptionHandler(1, CrashLogger);
 	ApplySkin(g_gameDir);
 	InstallCameraHook();
 	InstallProjectileHook();
-	g_commands = (FOSECommandTableInterface*)fose->QueryInterface(kInterface_CommandTable);
+	g_commands = (GN(FOSECommandTableInterface, NVSECommandTableInterface)*)se->QueryInterface(kInterface_CommandTable);
 	LoadConfig();
 	CloseHandle(CreateThread(nullptr, 0, HookWindowThread, nullptr, 0, nullptr));
 	return true;

@@ -1,5 +1,5 @@
 // The minimap: the ground around the player that can be walked on (the game's own navigation meshes,
-// so it works indoors as well as out), in the HUD's green and turned the way the view is turned, with
+// so it works indoors as well as out), in the HUD's colour and turned the way the view is turned, with
 // the player, the people about, doors, places and the quest's target on it. main.cpp draws it over the
 // finished frame (DrawOverlay); its shapes are worked out here.
 #include "iso.h"
@@ -7,6 +7,23 @@
 #include "fose/GameExtraData.h"
 #include <d3d9.h>
 #include <cmath>
+#ifdef GAME_NV
+#include "nvse/GameSettings.h"
+#endif
+
+// The HUD's colour, which the map's lines and frame take: Fallout 3's green; in New Vegas the player's own HUD
+// colour, uHUDColor (0xRRGGBBAA, amber unless changed in the display settings; read each frame, so a change
+// shows at once). The user asked for New Vegas's colours, 2026-12-18.
+struct Rgb { int r, g, b; };
+static Rgb HudColour()
+{
+#ifdef GAME_NV
+	static Setting* setting = nullptr;
+	if (!setting) GetIniSetting("uHUDColor:Interface", &setting);
+	if (setting) { UInt32 v = setting->data.uint; return { (int)(v >> 24), (int)(v >> 16 & 0xFF), (int)(v >> 8 & 0xFF) }; }
+#endif
+	return { 26, 255, 128 };
+}
 
 bool g_minimap = true;			// ini [Minimap] Show; the N key
 float g_minimapRange = 3000;	// ini [Minimap] Range: game units from the map's middle to its edge outdoors (half indoors)
@@ -90,10 +107,30 @@ bool TargetPlace(PlayerCharacter* player, TESObjectREFR* target, NavPoint* out)
 // The current quest objective's targets: PlayerCharacter +0x618 (FOSE) is the objective the game shows;
 // its +0x14 is a list { target, next } of 0x10-byte targets with the reference at +0xC (the layout New
 // Vegas, built on this engine, has; logged by "!questdbg"). A target's conditions are not checked.
+// The objective the game shows. Fallout 3 keeps that one at PlayerCharacter +0x618. New Vegas keeps a
+// list of every objective it has shown (+0x6BC): the one taken is the active quest's, displayed and not
+// completed (status bits 1 and 2), with the highest index, the furthest along.
+static UInt8* ShownObjective(PlayerCharacter* player)
+{
+#ifdef GAME_NV
+	UInt8* best = nullptr;
+	int guard = 0;
+	for (auto* n = player->questObjectiveList.Head(); n && guard < 256; n = n->next, ++guard)
+	{
+		UInt8* o = (UInt8*)n->data;
+		if (!o || IsBadReadPtr(o, 0x24) || *(TESQuest**)(o + 0x10) != player->quest || (*(UInt32*)(o + 0x20) & 3) != 1) continue;
+		if (!best || *(UInt32*)(o + 4) > *(UInt32*)(best + 4)) best = o;
+	}
+	return best;
+#else
+	return (UInt8*)player->questObjective;
+#endif
+}
+
 std::vector<TESObjectREFR*> QuestTargets(PlayerCharacter* player)
 {
 	std::vector<TESObjectREFR*> refs;
-	UInt8* objective = (UInt8*)player->questObjective;
+	UInt8* objective = ShownObjective(player);
 	if (!objective || IsBadReadPtr(objective, 0x24)) return refs;
 	struct Node { UInt8* target; Node* next; };
 	int guard = 0;
@@ -101,7 +138,7 @@ std::vector<TESObjectREFR*> QuestTargets(PlayerCharacter* player)
 	{
 		TESObjectREFR* ref = n->target && !IsBadReadPtr(n->target, 0x10) ? *(TESObjectREFR**)(n->target + 0xC) : nullptr;
 		UInt8 type = ref && !IsBadReadPtr(ref, 0x60) ? ref->typeID : 0;
-		if (type == kFormType_Reference || type == kFormType_ACHR || type == kFormType_ACRE) refs.push_back(ref);
+		if (type == kForm_Reference || type == kForm_ACHR || type == kForm_ACRE) refs.push_back(ref);
 	}
 	return refs;
 }
@@ -124,12 +161,12 @@ const float* MinimapBox() { return g_minimap && g_iso && g_box[2] > 0 ? g_box : 
 bool MinimapObjective(std::string* quest, std::string* objective, float* distance)
 {
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
-	UInt8* o = player ? (UInt8*)player->questObjective : nullptr;
+	UInt8* o = player ? ShownObjective(player) : nullptr;
 	if (!o || IsBadReadPtr(o, 0x24)) return false;
 	const char* text = *(const char**)(o + 8);
 	*objective = text && !IsBadStringPtrA(text, 512) ? text : "";
 	TESForm* form = *(TESForm**)(o + 0x10);
-	TESFullName* name = form && !IsBadReadPtr(form, 0x18) && form->typeID == kFormType_Quest ? form->GetFullName() : nullptr;
+	TESFullName* name = form && !IsBadReadPtr(form, 0x18) && form->typeID == kForm_Quest ? form->GetFullName() : nullptr;
 	*quest = name && name->name.m_data && !IsBadStringPtrA(name->name.m_data, 256) ? name->name.m_data : "";
 	*distance = -1;
 	for (const NavPoint& p : g_targets)
@@ -165,11 +202,11 @@ void MinimapTick()
 			if (!ref || ref == player || !ref->baseForm || (ref->flags & 0x820)) continue;	// 0x820: deleted or disabled
 			if (fabsf(ref->posX - player->posX) > reach || fabsf(ref->posY - player->posY) > reach) continue;
 			UInt8 type = ref->baseForm->typeID;
-			if (type == kFormType_NPC || type == kFormType_Creature)
+			if (type == kForm_NPC || type == kForm_Creature)
 			{
 				if (Condition("GetDead", ref) == 0) g_blips.push_back({ ref, Hostile(ref, player) || CombatEnemy(ref) ? kFoe : kPerson });
 			}
-			else if (type == kFormType_Door) { if (FarDoor(ref)) g_blips.push_back({ ref, kDoor }); }
+			else if (type == kForm_Door) { if (FarDoor(ref)) g_blips.push_back({ ref, kDoor }); }
 			else if (ref->extraDataList.GetByType(kExtraData_MapMarker)) g_blips.push_back({ ref, kPlace });
 		}
 	NavPoint at;
@@ -209,12 +246,15 @@ bool MinimapBuild(float width, float height, float yaw, std::vector<RingVertex>&
 	};
 	auto shade = [](int r, int g, int b, float f, int a = 235) { return (DWORD)D3DCOLOR_ARGB(a, (int)(r * f), (int)(g * f), (int)(b * f)); };
 	float px1 = (std::max)(1.0f, height / 720);	// a pixel at 720 lines
+	const Rgb hud = HudColour();
+	// The ground is the HUD colour, dark (Fallout 3's own pair kept as it was).
+	const Rgb ground = G(Rgb({ 20, 78, 44 }), Rgb({ (int)(hud.r * 0.3f), (int)(hud.g * 0.3f), (int)(hud.b * 0.3f) }));
 
 	rect(left, top, left + size, top + size, D3DCOLOR_ARGB(185, 0, 0, 0));
 
 	// The ground. Away from the player's own height it fades: indoors the floors above and below go, outdoors
 	// a hill or a walkway overhead only dims. Water is blue (triangle flag 0x200), and the edges where
-	// the walkable ground ends are drawn in the HUD's green: those are the walls, rocks and buildings.
+	// the walkable ground ends are drawn in the HUD's colour: those are the walls, rocks and buildings.
 	float far2 = range * 1.5f * range * 1.5f;
 	for (const NavMeshView& mesh : LoadedNavMeshes())
 		for (unsigned t = 0; t < mesh.numTris; ++t)
@@ -229,10 +269,10 @@ bool MinimapBuild(float width, float height, float yaw, std::vector<RingVertex>&
 			if (!indoors) f = (std::max)(f, 0.35f);
 			float sx[3], sy[3];
 			for (int k = 0; k < 3; ++k) at(v[k][0], v[k][1], &sx[k], &sy[k]);
-			tri(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2], (n.flags & 0x200) ? shade(30, 70, 120, f) : shade(20, 78, 44, f));
+			tri(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2], (n.flags & 0x200) ? shade(30, 70, 120, f) : shade(ground.r, ground.g, ground.b, f));
 			for (int e = 0; e < 3; ++e)
 				if (!(n.flags & (1u << e)) && n.edge[e] < 0)
-					line(sx[e], sy[e], sx[(e + 1) % 3], sy[(e + 1) % 3], px1 * 0.9f, shade(26, 255, 128, f, 245));
+					line(sx[e], sy[e], sx[(e + 1) % 3], sy[(e + 1) % 3], px1 * 0.9f, shade(hud.r, hud.g, hud.b, f, 245));
 		}
 
 	// Places, doors and people, each on a dark rim.
@@ -255,7 +295,8 @@ bool MinimapBuild(float width, float height, float yaw, std::vector<RingVertex>&
 			switch (b.kind)
 			{
 			case kPlace: blob(x, y, px1 * 4.5f, D3DCOLOR_ARGB(255, 235, 235, 225), true); break;
-			case kDoor: blob(x, y, px1 * 2.5f, D3DCOLOR_ARGB(255, 255, 185, 50), false); break;
+			// Doors orange, but pale blue in New Vegas, where orange is the HUD's own colour.
+			case kDoor: blob(x, y, px1 * 2.5f, G(D3DCOLOR_ARGB(255, 255, 185, 50), D3DCOLOR_ARGB(255, 190, 225, 255)), false); break;
 			case kPerson: blob(x, y, px1 * 2, D3DCOLOR_ARGB(255, 175, 255, 195), true); break;
 			case kFoe: blob(x, y, px1 * 2.8f, D3DCOLOR_ARGB(255, 235, 40, 30), true); break;
 			}
@@ -306,15 +347,15 @@ bool MinimapBuild(float width, float height, float yaw, std::vector<RingVertex>&
 	{
 		float nx = -s, ny = -c, edge = size / 2 - px1 * 10, out_ = (std::max)(fabsf(nx), fabsf(ny));
 		float x = cx + nx * edge / out_, y = cy + ny * edge / out_, g = px1 * 5, w = px1 * 1.1f;
-		DWORD green = D3DCOLOR_ARGB(255, 26, 255, 128);
+		DWORD green = D3DCOLOR_ARGB(255, hud.r, hud.g, hud.b);
 		rect(x - g - px1 * 2, y - g - px1 * 2, x + g + px1 * 2, y + g + px1 * 2, D3DCOLOR_ARGB(220, 0, 0, 0));
 		line(x - g * 0.6f, y + g * 0.8f, x - g * 0.6f, y - g * 0.8f, w, green);
 		line(x - g * 0.6f, y - g * 0.8f, x + g * 0.6f, y + g * 0.8f, w, green);
 		line(x + g * 0.6f, y + g * 0.8f, x + g * 0.6f, y - g * 0.8f, w, green);
 	}
 
-	// The frame, in the HUD's green.
-	DWORD frame = D3DCOLOR_ARGB(235, 26, 255, 128);
+	// The frame, in the HUD's colour.
+	DWORD frame = D3DCOLOR_ARGB(235, hud.r, hud.g, hud.b);
 	float b = px1 * 1.5f;
 	rect(left, top, left + size, top + b, frame);
 	rect(left, top + size - b, left + size, top + size, frame);
@@ -329,7 +370,7 @@ void MinimapDebugQuest()
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
 	if (!player) return;
 	TESForm* quest = (TESForm*)player->quest;
-	UInt8* objective = (UInt8*)player->questObjective;
+	UInt8* objective = ShownObjective(player);
 	Log("questdbg: quest %p (type %02X id %08lX), objective %p", quest, quest && !IsBadReadPtr(quest, 0x18) ? quest->typeID : 0,
 		quest && !IsBadReadPtr(quest, 0x18) ? quest->refID : 0, objective);
 	if (!objective || IsBadReadPtr(objective, 0x24)) return;
