@@ -2453,19 +2453,35 @@ static SavedLight g_savedLights[2];
 static int g_numSavedLights = 0;
 
 // A DirectInput scan code (FOSE's and the Mod Configuration Menu's key numbers; 256 and up are the mouse
-// buttons) as the Windows key code GetAsyncKeyState takes. 0 = no key.
+// buttons) as the Windows key code GetAsyncKeyState takes. 0 = no key. Either Alt, Ctrl or Shift will do.
+// shortcut: a US keyboard's key codes, so letters and punctuation follow the US layout, as [Keys] did up to
+// 0.1.5. Asking Windows (MapVirtualKey) would follow the player's layout, but next to GetAsyncKeyState that
+// is what virus scanners take for a keylogger: Nexus quarantined 0.1.6 for it.
 static int VkFromScan(int scan)
 {
 	static const int mouse[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
 	if (scan >= 256) return scan < 261 ? mouse[scan - 256] : 0;
-	int vk = scan > 0 ? (int)MapVirtualKeyA(scan & 0x80 ? 0xE000 | (scan & 0x7F) : scan, MAPVK_VSC_TO_VK_EX) : 0;
-	switch (vk)	// either Alt, Ctrl or Shift will do
-	{
-	case VK_LMENU: case VK_RMENU: return VK_MENU;
-	case VK_LCONTROL: case VK_RCONTROL: return VK_CONTROL;
-	case VK_LSHIFT: case VK_RSHIFT: return VK_SHIFT;
-	}
-	return vk;
+	static const struct { int first; const char* keys; } rows[] = { { 0x02, "1234567890" }, { 0x10, "QWERTYUIOP" }, { 0x1E, "ASDFGHJKL" }, { 0x2C, "ZXCVBNM" } };
+	for (const auto& row : rows)
+		if (scan >= row.first && scan < row.first + (int)strlen(row.keys)) return row.keys[scan - row.first];
+	if (scan >= 0x3B && scan <= 0x44) return VK_F1 + scan - 0x3B;
+	static const UInt8 other[][2] = {
+		{ 0x47, VK_NUMPAD7 }, { 0x48, VK_NUMPAD8 }, { 0x49, VK_NUMPAD9 }, { 0x4B, VK_NUMPAD4 }, { 0x4C, VK_NUMPAD5 },
+		{ 0x4D, VK_NUMPAD6 }, { 0x4F, VK_NUMPAD1 }, { 0x50, VK_NUMPAD2 }, { 0x51, VK_NUMPAD3 }, { 0x52, VK_NUMPAD0 },
+		{ 0x53, VK_DECIMAL },
+		{ 0x01, VK_ESCAPE }, { 0x0C, VK_OEM_MINUS }, { 0x0D, VK_OEM_PLUS }, { 0x0E, VK_BACK }, { 0x0F, VK_TAB },
+		{ 0x1A, VK_OEM_4 }, { 0x1B, VK_OEM_6 }, { 0x1C, VK_RETURN }, { 0x1D, VK_CONTROL }, { 0x27, VK_OEM_1 },
+		{ 0x28, VK_OEM_7 }, { 0x29, VK_OEM_3 }, { 0x2A, VK_SHIFT }, { 0x2B, VK_OEM_5 }, { 0x33, VK_OEM_COMMA },
+		{ 0x34, VK_OEM_PERIOD }, { 0x35, VK_OEM_2 }, { 0x36, VK_SHIFT }, { 0x37, VK_MULTIPLY }, { 0x38, VK_MENU },
+		{ 0x39, VK_SPACE }, { 0x3A, VK_CAPITAL }, { 0x45, VK_NUMLOCK }, { 0x46, VK_SCROLL }, { 0x4A, VK_SUBTRACT },
+		{ 0x4E, VK_ADD }, { 0x56, VK_OEM_102 }, { 0x57, VK_F11 }, { 0x58, VK_F12 }, { 0x9C, VK_RETURN },
+		{ 0x9D, VK_CONTROL }, { 0xB5, VK_DIVIDE }, { 0xB7, VK_SNAPSHOT }, { 0xB8, VK_MENU }, { 0xC5, VK_PAUSE },
+		{ 0xC7, VK_HOME }, { 0xC8, VK_UP }, { 0xC9, VK_PRIOR }, { 0xCB, VK_LEFT }, { 0xCD, VK_RIGHT }, { 0xCF, VK_END },
+		{ 0xD0, VK_DOWN }, { 0xD1, VK_NEXT }, { 0xD2, VK_INSERT }, { 0xD3, VK_DELETE }, { 0xDB, VK_LWIN },
+		{ 0xDC, VK_RWIN }, { 0xDD, VK_APPS } };
+	for (const auto& key : other)
+		if (key[0] == scan) return key[1];
+	return 0;
 }
 
 // reload: the ini changed while the game runs (WatchConfig). The camera's turn, F8's on/off and N's map stay
