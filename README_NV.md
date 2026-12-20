@@ -1,6 +1,6 @@
 # Fallout New Vegas Classic
 
-Version 0.1.6.2, experimental: the first New Vegas release, for New Vegas and for Tale of Two Wastelands.
+Version 0.1.6.3, experimental, for New Vegas and for Tale of Two Wastelands.
 Plays Fallout: New Vegas the way Fallout 1 and 2 played: a fixed top-down view at their own angle,
 turn-based fights with action points, and the game's own interface. It is the same mod as Fallout 3
 Classic, built for New Vegas.
@@ -13,6 +13,15 @@ Mitchell). **Not tried yet:** a new game played from the start, the Strip and th
 companions and their wheel, hardcore mode, the casino games and the add-ons (Dead Money, Honest Hearts,
 Old World Blues, Lonesome Road). **Tale of Two Wastelands:** tried in Megaton and Springvale (camera,
 roof cut, bar, minimap); a new game from Vault 101 not tried yet. Keep a save from before you install it.
+
+## What's new in 0.1.6.3
+
+- Fixed: the mod could stay off ("Fallout New Vegas Classic is not running") although `nvse.log` said
+  `isometric_nv.dll` loaded, when another plugin opened a window of its own first: the mod now hooks the
+  game's own window.
+- The bar's **1ST** button gives the attack back only once the mouse button has been up a moment, so a
+  held click cannot fire a shot in first person.
+- The "not running" message asks for `isometric.log` when the plugin did load.
 
 ## You need
 
