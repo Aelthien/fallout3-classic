@@ -1,6 +1,6 @@
 # Fallout New Vegas Classic
 
-Version 0.1.6.3, experimental, for New Vegas and for Tale of Two Wastelands.
+Version 0.1.6.4, experimental, for New Vegas and for Tale of Two Wastelands.
 Plays Fallout: New Vegas the way Fallout 1 and 2 played: a fixed top-down view at their own angle,
 turn-based fights with action points, and the game's own interface. It is the same mod as Fallout 3
 Classic, built for New Vegas.
@@ -14,14 +14,15 @@ companions and their wheel, hardcore mode, the casino games and the add-ons (Dea
 Old World Blues, Lonesome Road). **Tale of Two Wastelands:** tried in Megaton and Springvale (camera,
 roof cut, bar, minimap); a new game from Vault 101 not tried yet. Keep a save from before you install it.
 
-## What's new in 0.1.6.3
+## What's new in 0.1.6.4
 
-- Fixed: the mod could stay off ("Fallout New Vegas Classic is not running") although `nvse.log` said
-  `isometric_nv.dll` loaded, when another plugin opened a window of its own first: the mod now hooks the
-  game's own window.
-- The bar's **1ST** button gives the attack back only once the mouse button has been up a moment, so a
-  held click cannot fire a shot in first person.
-- The "not running" message asks for `isometric.log` when the plugin did load.
+- Fixed: attacks did nothing with **JIP LN NVSE** installed, so nobody could fight in Tale of Two
+  Wastelands, which needs it. JIP LN changes the command the mod used to press Attack.
+- Fixed: the help the game shows the first time you open a Pip-Boy page was not drawn, and Tab did not
+  close the Pip-Boy until you pressed E. It shows now, with its Close button.
+- Fixed: **F** (first person) sometimes left the camera behind your character instead.
+- **F8** during the opening now says that the view comes on by itself when the opening is over, and no
+  longer leaves the view off afterwards.
 
 ## You need
 

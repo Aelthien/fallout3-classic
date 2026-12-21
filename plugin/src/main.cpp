@@ -75,6 +75,31 @@ void HudText(int slot, const char* text)
 	g_hudText[slot] = text;
 }
 
+#ifdef GAME_NV
+// JIP LN NVSE (which Tale of Two Wastelands needs) puts its own DisableControl, EnableControl and TapControl over
+// xNVSE's. Its DisableControl drops the "player's presses only" mask, so the Attack the plugin taps never fired (JIP
+// 57.30, internal/patches_cmd.h; four players could not attack, 2026-12-21): the block on the plugin's own presses
+// (mask 2) is lifted again from the control's key and mouse button. With a controller connected JIP's three act on
+// the pad alone, which is what fires then (the game ignores the mouse), so the control lines themselves still run;
+// EnableControl gives the keys back as well, in case the pad came after they were blocked.
+static void AfterControlLine(const char* line)
+{
+	bool block = !_strnicmp(line, "DisableControl ", 15);
+	if (!block && _strnicmp(line, "EnableControl ", 14) != 0) return;
+	UInt32 control = atoi(line + (block ? 15 : 14));
+	UInt8* input = *(UInt8**)0x011F35CC;	// OSInputGlobals: the controls' keys, then their mouse buttons, a byte each (0xFF = none)
+	if (!input || control >= 28) return;
+	UInt32 codes[2] = { input[0x1B94 + control], 256u + input[0x1BB0 + control] };
+	for (UInt32 code : codes)
+	{
+		if ((code & 0xFF) == 0xFF) continue;
+		char keyLine[32];
+		sprintf(keyLine, block ? "EnableKey %u 2" : "EnableKey %u", code);
+		RunConsoleLine(keyLine);
+	}
+}
+#endif
+
 void RunConsoleLine(const char* line, void* onRef)
 {
 	typedef void (__thiscall* ScriptFn)(void* script);
@@ -90,6 +115,9 @@ void RunConsoleLine(const char* line, void* onRef)
 	((SetTextFn)G(0x00517450, 0x005ABE50))(script, line);
 	((RunFn)G(0x00518D30, 0x005AC400))(script, *(void**)console, 1, selectedRef);	// 1 = console compiler
 	((ScriptFn)G(0x00519960, 0x005AA1A0))(script);							// Script::~Script
+#ifdef GAME_NV
+	AfterControlLine(line);
+#endif
 }
 
 // ---- world camera (layout read from the BSSceneGraph constructor at 0x00AAF1A0) ----
@@ -2523,6 +2551,7 @@ static bool g_mapMouse = false;
 static bool g_lockKeys = false;
 static bool g_attackBlocked = true;
 static bool g_attackOnRelease = false;	// Attack is given back once the left button is up (the 1ST click would fire)
+static bool g_firstOnRelease = false;	// first person is asked for once more when F is up
 static bool g_forwardHeld = false;
 static void* g_setupCell = nullptr;	// the cell the camera and light are currently set up for
 // Interior lighting data we changed, with the original values. A cell has its own block (+0x44) and
@@ -2985,6 +3014,7 @@ static void IsoOff(PlayerCharacter* player)
 	// The bar's 1ST button switches on the press: in first person the same press, still held, was an attack
 	// and shot at whatever was in front (2026-12-19 footage). Attack comes back when the button is up.
 	g_attackOnRelease = true;
+	g_firstOnRelease = true;
 	g_attackBlocked = false;
 	g_mapMouse = false;
 	g_lockKeys = false;
@@ -3043,7 +3073,16 @@ static void ModeTick()
 	bool zin = focused && ((GetAsyncKeyState(g_config.keyZoomIn) & 0x8000) || (GetAsyncKeyState(VK_ADD) & 0x8000));
 	bool zout = focused && ((GetAsyncKeyState(g_config.keyZoomOut) & 0x8000) || (GetAsyncKeyState(VK_SUBTRACT) & 0x8000));
 	bool map = focused && (GetAsyncKeyState(g_config.keyMinimap) & 0x8000);
-	if (toggle && !toggleWas) { g_wantIso = !g_wantIso; g_fpNavMode = false; }
+	if (toggle && !toggleWas && inGame && g_introRunning)
+	{
+		// The mode waits for the opening to end. The key did nothing one could see there, and each press quietly
+		// turned "on" into "off" for afterwards (DrNewb, Nexus, 2026-12-20: "f8 does nothing").
+		g_wantIso = true;
+		Log("mode: the toggle key during the opening");
+		((bool (__cdecl*)(const char*, UInt32, const char*, const char*, float, bool))G(0x0061B850, 0x007052F0))(
+			GN("Fallout 3 Classic", "Fallout New Vegas Classic") ": the view comes on by itself when the opening is over.", 0, nullptr, nullptr, 5, false);
+	}
+	else if (toggle && !toggleWas) { g_wantIso = !g_wantIso; g_fpNavMode = false; }
 	if (inGame && !g_introRunning && !MenuMode() && fp && !fpWas) IsoToggleFirstPerson(false);
 	if (g_iso && !MenuMode())
 	{
@@ -3977,9 +4016,9 @@ static void Tick()
 	// Menu transitions in the log give tests a timeline (and prove MenuVisible on this exe).
 	static const UInt32 watched[] = { kMenuType_Start, kMenuType_Loading, kMenuType_HUDMain, kMenuType_Message, kMenuType_Dialog,	// Dialog: tools/talk.sh stops clicking when the talk is over
 		kMenuType_Inventory, kMenuType_Stats, kMenuType_Map, kMenuType_LevelUp,	// the Pip-Boy pages and the level-up page (it blocks saving)
-		kMenuType_Quantity };	// "how many?"
-	static bool was[10];
-	for (int i = 0; i < 10; ++i)
+		kMenuType_Quantity, kMenuType_Tutorial };	// "how many?", the first-time help
+	static bool was[_countof(watched)];
+	for (int i = 0; i < _countof(watched); ++i)
 	{
 		bool now = MenuVisible(watched[i]);
 		if (now != was[i])
@@ -4013,11 +4052,12 @@ static void Tick()
 	// So is the pause menu, which Esc opens over a page: drawn nowhere, the game looked stuck under the
 	// page until Tab (Germantown police station, Canterbury Commons, 2026-12-03).
 	// The same for "how many?" (dropping a stack, right button): drawn nowhere while the setting is off.
-	g_flatPipboy = g_iso && page && !MenuVisible(kMenuType_Message) && !MenuVisible(kMenuType_Start) && !MenuVisible(kMenuType_Quantity);
+	// And for the help the game shows the first time a page is opened: unseen, it kept Tab from closing the Pip-Boy (2026-12-21).
+	g_flatPipboy = g_iso && page && !MenuVisible(kMenuType_Message) && !MenuVisible(kMenuType_Start) && !MenuVisible(kMenuType_Quantity) && !MenuVisible(kMenuType_Tutorial);
 	// A message box by itself (the add-ons' notices on leaving Vault 101, 2026-11-23) follows the pointer
 	// too, so that the arrow does not jump to wherever the game's own cursor last was; the game draws its
 	// cursor there, so the Windows one is not shown on top of it (g_gameCursorShown).
-	g_pointerMenu = g_flatPipboy || (g_iso && (MenuVisible(kMenuType_Dialog) || MenuVisible(kMenuType_Message) || MenuVisible(kMenuType_Quantity)));	// not the terminal: its entries did not answer a copied pointer (tried 2026-11-24); it keeps the game's own cursor
+	g_pointerMenu = g_flatPipboy || (g_iso && (MenuVisible(kMenuType_Dialog) || MenuVisible(kMenuType_Message) || MenuVisible(kMenuType_Quantity) || MenuVisible(kMenuType_Tutorial)));	// not the terminal: its entries did not answer a copied pointer (tried 2026-11-24); it keeps the game's own cursor
 	g_gameCursorShown = g_iso && MenuVisible(kMenuType_Message) && !page && !MenuVisible(kMenuType_Dialog);
 	// The world map moves its own pointer (MM_WorldMapCursor) from the game's mouse input, which
 	// "DisableMouse" (IsoSetup) turns off so that the mouse does not turn the player: given back while
@@ -4133,6 +4173,21 @@ static void Tick()
 	{
 		if (!g_iso) RunConsoleLine("EnableControl 4");
 		g_attackOnRelease = false;
+	}
+	// F is the game's own camera switch too: it answered the same press after IsoOff had asked for first person,
+	// and left the camera behind the player (New Vegas, 2 of 6 and 5 of 6 presses, 2026-12-21).
+	static DWORD firstUpSince = 0;
+	if (GetAsyncKeyState(g_config.keyFirstPerson) & 0x8000) firstUpSince = 0;
+	else if (!firstUpSince) firstUpSince = GetTickCount();
+	if (g_firstOnRelease && (g_iso || (firstUpSince && GetTickCount() - firstUpSince > 100)))
+	{
+		PlayerCharacter* player = PlayerCharacter::GetSingleton();
+		if (!g_iso && player && player->bThirdPerson)
+		{
+			((bool (__thiscall*)(PlayerCharacter*, char))G(0x00775430, 0x00950110))(player, 1);
+			Log("mode: the game's own camera switch put third person back; first person asked for again");
+		}
+		g_firstOnRelease = false;
 	}
 	bool blockAttack = !MenuMode();
 	if (g_iso && blockAttack != g_attackBlocked) RunConsoleLine(blockAttack ? "DisableControl 4" PLAYER_ONLY : "EnableControl 4");
