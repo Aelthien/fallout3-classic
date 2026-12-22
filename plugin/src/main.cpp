@@ -2511,11 +2511,63 @@ static void TrackTick()
 // (2026-12-18). Appended to every "DisableControl n".
 #define PLAYER_ONLY GN("", " 1")
 
+// The player's look reads the mouse (or the pad's stick), then tests whether looking is switched off and throws
+// the movement away if so: yes in the top-down view, where the mouse only points. The console's "DisableMouse"
+// was to do this, but no script extender has that command: the mouse turned the character in both games
+// (Nexus, 2026-12-21). Hooked at the test and not at the reading, which lStewieAl's Tweaks replaces.
+#ifdef GAME_NV
+static UInt32 g_lookDisabled = 0;
+static bool __fastcall LookDisabledHook(void* player, void*, UInt32 flag)
+{
+	bool off = ((bool (__thiscall*)(void*, UInt32))g_lookDisabled)(player, flag);	// always asked: JIP LN runs its own cursor from it
+	return off || g_iso;
+}
+#else
+// In place of "test byte ptr [ebp+5DCh], 2"; the jump after it reads the zero flag, and nothing else may change.
+static __declspec(naked) void LookDisabledHook()
+{
+	__asm
+	{
+		cmp byte ptr g_iso, 0
+		jne off
+		test byte ptr [ebp + 0x5DC], 2
+		ret
+	off:
+		test esp, esp
+		ret
+	}
+}
+#endif
+
+// Put in when the mode first starts and not as the plugin loads: JIP LN hooks New Vegas's call too, later than that.
+static void InstallLookHook()
+{
+	static bool done = false;
+	if (done) return;
+	done = true;
+#ifdef GAME_NV
+	if (*(UInt8*)0x009459ED == 0xE8 && *(UInt32*)0x009459F2 == 0x85D0B60F)
+	{
+		g_lookDisabled = 0x009459F2 + *(SInt32*)0x009459EE;
+		WriteRelCall(0x009459ED, (UInt32)LookDisabledHook);
+		return;
+	}
+#else
+	if (*(UInt32*)0x0077C285 == 0x05DC85F6 && *(UInt32*)0x0077C289 == 0x74020000)
+	{
+		WriteRelCall(0x0077C285, (UInt32)LookDisabledHook);
+		SafeWrite16(0x0077C28A, 0x9090);
+		return;
+	}
+#endif
+	Log("look hook NOT installed: unexpected code at %08X", G(0x0077C285, 0x009459ED));
+}
+
 // Game-side switches isometric mode needs. Console lines, so call from the tick only.
 static void IsoSetup()
 {
+	InstallLookHook();
 	static const char* lines[] = {
-		"DisableMouse",			// FOSE: the mouse no longer turns the player
 		"DisableControl 4" PLAYER_ONLY,		// Attack: clicks are orders, the plugin presses Attack itself
 		"DisableControl 12" PLAYER_ONLY,	// Jump: Space ends the turn
 #ifndef GAME_NV	// New Vegas will not open the Pip-Boy in third person with it off (seen 2026-12-18); the
@@ -2547,7 +2599,6 @@ static IsoConfig g_config;
 static bool g_wantIso = false;		// what the player asked for (ini, then the toggle key)
 static bool g_fpNavMode = false;	// true when switched into first person for tight-area navigation
 static bool g_introRunning = false;	// opening quests CG00..CG03 still running
-static bool g_mapMouse = false;
 static bool g_lockKeys = false;
 static bool g_attackBlocked = true;
 static bool g_attackOnRelease = false;	// Attack is given back once the left button is up (the 1ST click would fire)
@@ -2929,7 +2980,6 @@ static void IsoOn(PlayerCharacter* player)
 	g_setupCell = nullptr;
 	IsoSetup();
 	g_attackBlocked = true;
-	g_mapMouse = false;
 	g_lockKeys = false;
 	// The engine's own first/third-person switch (found with "!watchplayer 5A8": it writes the
 	// wanted-state byte at +0x5AA; the camera update then sets bThirdPerson). 0 = third person.
@@ -3003,7 +3053,6 @@ static void IsoOff(PlayerCharacter* player)
 	HudText(0, "");
 	HudText(1, "");
 	for (const char* line : {
-		"EnableMouse",
 		"EnableControl 1", "EnableControl 2", "EnableControl 3",
 		"EnableControl 6", "EnableControl 12", "EnableControl 13", "EnableControl 16",
 		"SetNumericGameSetting fAutoAimMaxDegrees 20",
@@ -3016,7 +3065,6 @@ static void IsoOff(PlayerCharacter* player)
 	g_attackOnRelease = true;
 	g_firstOnRelease = true;
 	g_attackBlocked = false;
-	g_mapMouse = false;
 	g_lockKeys = false;
 	Log("mode: off (first person)");
 }
@@ -4059,16 +4107,6 @@ static void Tick()
 	// cursor there, so the Windows one is not shown on top of it (g_gameCursorShown).
 	g_pointerMenu = g_flatPipboy || (g_iso && (MenuVisible(kMenuType_Dialog) || MenuVisible(kMenuType_Message) || MenuVisible(kMenuType_Quantity) || MenuVisible(kMenuType_Tutorial)));	// not the terminal: its entries did not answer a copied pointer (tried 2026-11-24); it keeps the game's own cursor
 	g_gameCursorShown = g_iso && MenuVisible(kMenuType_Message) && !page && !MenuVisible(kMenuType_Dialog);
-	// The world map moves its own pointer (MM_WorldMapCursor) from the game's mouse input, which
-	// "DisableMouse" (IsoSetup) turns off so that the mouse does not turn the player: given back while
-	// the map page is open, where nothing turns.
-	bool wantMapMouse = g_iso && (MenuVisible(kMenuType_Map) || MenuVisible(kMenuType_LockPick));
-	if (wantMapMouse != g_mapMouse)
-	{
-		g_mapMouse = wantMapMouse;
-		if (g_mapMouse || g_iso) RunConsoleLine(g_mapMouse ? "EnableMouse" : "DisableMouse");	// the mode switched off with the page open has given everything back
-		Log("map: game mouse %s", g_mapMouse ? "on" : "off");
-	}
 	// The lock's torque is W, S, A or D (its help says so), and the mode disables Backward and the two
 	// strafes for its own walking: only W turned a lock (Anchorage's Field Storage, 2026-11-25). Given
 	// back while the lock-picking screen is open.

@@ -3,7 +3,7 @@
 This is the source of `isometric.dll`, the FOSE plugin in Fallout 3 Classic (Nexus Mods, Fallout 3,
 mod 27873), and of `isometric_nv.dll`, the xNVSE plugin in Fallout New Vegas Classic (the same mod for New Vegas
 and Tale of Two Wastelands). Each tag is the exact source of a release: `v0.1.6` and `v0.1.6.1` of Fallout 3
-Classic (`v0.1.6.2` on the branch `fallout3-0.1.6.x`), `v0.1.6.2-nv` of Fallout New Vegas Classic.
+Classic (`v0.1.6.2` on the branch `fallout3-0.1.6.x`), `v0.1.6.2-nv` of Fallout New Vegas Classic. From `v0.1.6.5` one tag is the source of both games.
 
 ## The plugin (isometric.dll)
 
