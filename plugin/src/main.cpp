@@ -1571,6 +1571,26 @@ __declspec(naked) static void PickBoundsHook()
 }
 
 #ifdef GAME_NV
+// New Vegas's pools for short-lived memory (0x00AA5EC0, one for each path search at work) reserve 8 MB and never look
+// whether they got it. Without the 4 GB patch a busy place can leave no such hole in the game's 2 GB: the next search
+// then wrote to address 0 and the game was gone (0x00AA55A6, 2026-12-22). It gets the largest smaller piece instead.
+// shortcut: a search that outgrows that piece still fails; the 4 GB patch is the full cure, and the readme asks for it.
+// It asks through the game's own import slot, as the call it replaces does, so a heap replacer that took the slot over is
+// still the one asked. (An import of our own also made Microsoft's scanner call the plugin a trojan, 2026-12-22.)
+static LPVOID WINAPI ReservePool(LPVOID at, SIZE_T size, DWORD type, DWORD protect)
+{
+	static LONG told = 0;
+	for (; size >= 0x100000; size /= 2)
+		if (LPVOID p = (*(decltype(&VirtualAlloc)*)0x00FDF114)(at, size, type, protect))
+		{
+			if (size < 0x800000 && !InterlockedExchange(&told, 1)) Log("memory: no 8 MB free in one piece for a path search, it gets %lu MB (the 4 GB patch is missing)", (UInt32)size >> 20);
+			return p;
+		}
+	return nullptr;
+}
+#endif
+
+#ifdef GAME_NV
 // New Vegas's pick (PickMenus 0x007126C0, built /Od) keeps the rectangle in locals, [ebp-0x94] on (left,
 // top, right, bottom), and scales it itself only with an INI flag (0x011DB2CC, value at +4) and the
 // manager's +0x170 both set; otherwise it stays in the Pip-Boy screen's space, as in Fallout 3. At 4K the
@@ -1666,6 +1686,11 @@ static void InstallCameraHook()
 		WriteRelJump(G(0x00B0D970, 0x00B97D20), (UInt32)ScissorHook);
 	else Log("clip hook NOT installed: unexpected code at the scissor function");
 #ifdef GAME_NV
+	if (*(UInt32*)0x00AA5ED7 == 0xF11415FF && *(UInt16*)0x00AA5EDB == 0x00FD)	// "call [VirtualAlloc]"; a heap replacer's own code is left alone
+	{
+		WriteRelCall(0x00AA5ED7, (UInt32)ReservePool);
+		SafeWrite8(0x00AA5EDC, 0x90);
+	}
 	if (*(UInt32*)0x00712C1B == 0xFF6CBD83 && *(UInt16*)0x00712C1F == 0xFFFF && *(UInt8*)0x00712C21 == 0)
 	{
 		WriteRelJump(0x00712C1B, (UInt32)PickBoundsHookNV);
@@ -4065,6 +4090,27 @@ static DWORD WINAPI Watchdog(LPVOID)
 	}
 }
 
+// A yes/no setting of the game's ini held at a value for as long as asked; then the player's own comes back.
+struct HeldSetting
+{
+	const char* name;
+	UInt32 to;
+	bool held = false;
+	UInt32 was = 0;
+	HeldSetting(const char* n, UInt32 t) : name(n), to(t) {}
+	void Hold(bool hold)
+	{
+		Setting* setting = nullptr;
+		if (hold == held || !GetIniSetting(name, &setting) || !setting) return;
+		held = hold;
+		if (hold) was = setting->data.uint & 0xFF ? 1 : 0;
+		char line[96];
+		sprintf(line, "setini \"%s\" %lu", name, hold ? to : was);
+		RunConsoleLine(line);
+		Log("mode: %s", line);
+	}
+};
+
 static void Tick()
 {
 	if (!g_mainThread) { g_mainThread = GetCurrentThreadId(); CloseHandle(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr)); }
@@ -4194,6 +4240,10 @@ static void Tick()
 	TrackTick();
 	NpcLogTick();
 	ModeTick();
+	// After two minutes without a key the game sends its camera round the character. From above nothing shows it, but
+	// no Pip-Boy page opens until the player moves: the bar's INV, CHA, MAP and PIP were dead (2026-12-22).
+	static HeldSetting idleCamera("bDisableAutoVanityMode:General", 1);
+	idleCamera.Hold(g_iso);
 	CombatTick();
 	ExploreTick();
 	MinimapTick();
