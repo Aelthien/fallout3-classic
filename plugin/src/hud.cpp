@@ -662,6 +662,11 @@ void HudTick(const std::string& status)
 		// and these fill the screen with the HUD left on: the ring lay on the Overseer's terminal (2026-11-24)
 		|| MenuVisible(kMenuType_Computers) || MenuVisible(kMenuType_Hacking) || MenuVisible(kMenuType_LockPick) || MenuVisible(kMenuType_Book)
 		|| MenuVisible(kMenuType_RaceSex);	// the face editor (Pinkerton's surgery)
+#ifdef GAME_NV
+	// its own: a weapon's mods, then companion wheel, trait, crafting, slot machine, blackjack, roulette, caravan, traits (their numbers lay on the bar)
+	talking |= MenuVisible(kMenuType_ItemMod);
+	for (UInt32 type = kMenuType_CompanionWheel; type <= kMenuType_Trait; ++type) talking |= MenuVisible(type);
+#endif
 	SetNumber(bar, kTileValue_visible, g_iso && !talking ? 1.0f : 0.0f);
 	FloatTick(HudRoot(), !talking);
 	if (Tile* head = Classic() ? HudRoot()->GetChild("IsoHeadClassic") : nullptr)	// the add-on's frame round the talking head

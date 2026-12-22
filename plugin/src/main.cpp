@@ -1455,7 +1455,12 @@ static void SyncMenuCursor()
 static void PlacePipboyPages()
 {
 	static const struct { UInt32 type; const char* backdrop; } pages[] = {
-		{ kMenuType_Inventory, "IM_Background" }, { kMenuType_Stats, "background_layout" }, { kMenuType_Map, "MM_Background" } };
+		{ kMenuType_Inventory, "IM_Background" }, { kMenuType_Stats, "background_layout" }, { kMenuType_Map, "MM_Background" },
+		{ kMenuType_Repair, "RM_Background" },
+#ifdef GAME_NV
+		{ kMenuType_ItemMod, "WMM_Background" },
+#endif
+	};
 	RECT client;
 	float width = GetClientRect(g_hwnd, &client) && client.bottom > 0 ? client.right * 960.0f / client.bottom : 1280;
 	for (const auto& page : pages)
@@ -1571,11 +1576,15 @@ __declspec(naked) static void PickBoundsHook()
 // manager's +0x170 both set; otherwise it stays in the Pip-Boy screen's space, as in Fallout 3. At 4K the
 // quest list's rows answered neither hover nor click (2026-12-19). "cmp dword [ebp-0x94], 0" (7 bytes,
 // 0x00712C1B), where both ways meet, is replaced by a jump here.
+// It then compares them with the pointer's place times the manager's +0x4D0 (4/3 at 16:9) when the local byte at
+// [ebp-0x7D] says so: drawn flat, that is one screen, so a list answered only where the two overlap (2026-12-21).
 static void __cdecl AdjustPickBoundsNV(LONG* rect)
 {
 	UInt8* manager = *(UInt8**)0x011D8A80;
 	if (*(UInt8*)(0x011DB2CC + 4) && manager && manager[0x170]) return;	// the game scaled it already
 	AdjustScissor(rect);
+	if (g_flatPipboy && manager && ((UInt8*)rect)[0x94 - 0x7D])
+		for (int i = 0; i < 4; i += 2) rect[i] = (LONG)(rect[i] * *(float*)(manager + 0x4D0));
 }
 
 __declspec(naked) static void PickBoundsHookNV()
@@ -4095,6 +4104,9 @@ static void Tick()
 	static const UInt8 pipboyModeDefault = *(UInt8*)G(0x01077610, 0x011DB2D0);
 	bool page = MenuVisible(kMenuType_Inventory) || MenuVisible(kMenuType_Stats) || MenuVisible(kMenuType_Map)
 		|| MenuVisible(kMenuType_Repair);	// the game's own list of Pip-Boy pages (0x0061EAD0)
+#ifdef GAME_NV
+	page |= MenuVisible(kMenuType_ItemMod);	// a weapon's mods: drawn nowhere before (2026-12-21)
+#endif
 	// A message box over a page (fast travel's "Do you want to travel to ...?") is not drawn while the
 	// setting is off: the page gives way to it while it is open.
 	// So is the pause menu, which Esc opens over a page: drawn nowhere, the game looked stuck under the
