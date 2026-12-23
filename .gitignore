@@ -8,3 +8,5 @@ menus_build/
 menus_build_classic/
 dist/
 __pycache__/
+/graphify-out
+/plugin/build-nv

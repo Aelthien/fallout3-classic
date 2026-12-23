@@ -332,7 +332,10 @@ def _black(name, x, y, w, h):
 		</image>"""
 
 def _head_classic():
-    from head_sides import SIDE_W
+    if "--base-only" in sys.argv:
+        SIDE_W = 512
+    else:
+        from head_sides import SIDE_W
     return rf"""
   <!-- isometric mod: the talking head's frame, Fallout 1-style add-on (plugin/src/hud.cpp) -->
   <rect name="IsoHeadClassic">
@@ -516,6 +519,8 @@ def check(classic):
     for name in ("main/hud_main_menu.xml", "isometric/pip_tabs.xml"):
         with open(os.path.join(OUT, name), encoding="cp1252") as f:
             for picture in re.findall(r"Interface\\Isometric\\([\w\\]+\.dds)", f.read(), re.I):	# the add-on's are in their own folder
+                if "--base-only" in sys.argv and picture.lower().startswith("classic\\"):
+                    continue
                 files.add(os.path.join(os.path.dirname(classic) if picture.lower().startswith("classic\\") else textures, picture))
     missing += [f for f in sorted(files) if not os.path.exists(f)]
     if missing:
@@ -605,6 +610,8 @@ def build():
     # The Fallout 1-style add-on's pictures, in their own folder (packed as their own archive). Slow to draw:
     # drawn again only when this file or head_sides.py is newer than them.
     classic = os.path.join(ROOT, "menus_build_classic", "textures", "interface", "isometric", "classic")
+    if "--base-only" in sys.argv:
+        return check(classic)
     stamp = os.path.join(classic, "head_side_r.dds")
     newest = max(os.path.getmtime(os.path.join(ROOT, "tools", n)) for n in ("build_menus.py", "head_sides.py"))
     if not os.path.exists(stamp) or os.path.getmtime(stamp) < newest:

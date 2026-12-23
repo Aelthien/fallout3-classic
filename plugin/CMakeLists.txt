@@ -30,7 +30,8 @@ set(FOSE_SRC
 add_executable(turns_test test/turns_test.cpp test/nav_test.cpp)
 add_custom_command(TARGET turns_test POST_BUILD COMMAND turns_test)
 
-set(PLUGIN_SRC src/main.cpp src/minimap.cpp src/watch.cpp src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp src/version.rc)
+set(PLUGIN_SRC src/main.cpp src/screen.cpp src/minimap.cpp src/watch.cpp src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp src/version.rc)
+if(EXISTS "${FOSE_ROOT}/fose/fose/GameAPI.cpp")
 add_library(isometric SHARED ${PLUGIN_SRC} ${FOSE_SRC})
 add_dependencies(isometric turns_test)
 target_include_directories(isometric PRIVATE src ${FOSE_ROOT} ${FOSE_ROOT}/fose ${FOSE_ROOT}/fose/fose)
@@ -42,6 +43,8 @@ target_compile_definitions(isometric PRIVATE
 target_compile_options(isometric PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/FIprefix.h /W3 /wd4996>)
 # Static CRT: players need no VC++ redistributable.
 set_property(TARGET isometric PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+endif()
 
 # New Vegas build: the same sources against xNVSE (extern/xnvse, a copy of github.com/xNVSE/NVSE; not in
 # git). nv/shim maps FOSE's header names to xNVSE's. G(fo3, nv) in src/game.h picks the addresses.
@@ -74,7 +77,7 @@ set(XNVSE_SRC
     ${XNVSE_ROOT}/common/IFileStream.cpp
     ${XNVSE_ROOT}/common/IDataStream.cpp
 )
-add_library(isometric_nv SHARED ${PLUGIN_SRC} ${XNVSE_SRC})
+add_library(isometric_nv SHARED src/input_nv.cpp ${PLUGIN_SRC} ${XNVSE_SRC})
 add_dependencies(isometric_nv turns_test)
 target_include_directories(isometric_nv PRIVATE nv/shim src ${XNVSE_ROOT} ${XNVSE_ROOT}/nvse)
 target_compile_definitions(isometric_nv PRIVATE

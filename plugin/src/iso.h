@@ -2,6 +2,11 @@
 #pragma once
 #include "fose/GameObjects.h"
 #include "forms.h"
+#ifdef GAME_NV
+#include "input_nv.h"
+#else
+inline bool MouseButtonDown(int InButton) { return (GetAsyncKeyState(InButton) & 0x8000) != 0; }
+#endif
 #include <string>
 #include <vector>
 

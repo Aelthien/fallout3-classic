@@ -4,6 +4,7 @@
 // is free to act: everyone in the fight is held with SetRestrained except the one whose turn it
 // is, and that one loses action points for what it is seen doing.
 #include "iso.h"
+#include "screen.h"
 #include "turns.h"
 #include "fose/GameExtraData.h"
 #include "fose/GameMenus.h"
@@ -266,7 +267,7 @@ int HitChance(TESObjectREFR* player, TESObjectREFR* target, int penalty = 0)
 static bool PointerOnBody(TESObjectREFR* ref, long* depth)
 {
 	POINT cursor, feet, top;
-	if (!GetCursorPos(&cursor) || !ScreenToClient(g_hwnd, &cursor)) return false;
+	if (!GetCursorClientPos(cursor)) return false;
 	UInt8* node = SceneNode(ref);
 	float* bound = node ? *(float**)(node + 0x20) : nullptr;
 	float height = bound ? 2 * (bound[2] - ref->posZ) : 116;
@@ -477,7 +478,7 @@ static bool OnScreen(TESObjectREFR* ref)
 	float feet[3] = { ref->posX, ref->posY, ref->posZ };
 	POINT at;
 	RECT client;
-	return WorldToScreen(feet, &at) && GetClientRect(g_hwnd, &client) && at.x >= 0 && at.y >= 0 && at.x < client.right && at.y < client.bottom;
+	return WorldToScreen(feet, &at) && GetGameClientRect(client) && at.x >= 0 && at.y >= 0 && at.x < client.right && at.y < client.bottom;
 }
 
 // Where an actor outside the window is, for the status line ("" while it is in view): a fight takes in
@@ -488,7 +489,7 @@ static const char* OffScreenSide(TESObjectREFR* ref)
 	float feet[3] = { ref->posX, ref->posY, ref->posZ };
 	POINT at;
 	RECT client;
-	if (!WorldToScreen(feet, &at) || !GetClientRect(g_hwnd, &client)) return "";
+	if (!WorldToScreen(feet, &at) || !GetGameClientRect(client)) return "";
 	const char* v = at.y < 0 ? "top" : at.y >= client.bottom ? "bottom" : "";
 	const char* h = at.x < 0 ? "left" : at.x >= client.right ? "right" : "";
 	if (!*v && !*h) return "";
@@ -707,7 +708,7 @@ bool g_endTurnAsked = false;	// the bar's End Turn button was clicked
 int CombatFoesOffScreen(POINT* at, bool* acting, int most)
 {
 	RECT client;
-	if (!g_turns.Active() || !GetClientRect(g_hwnd, &client)) return 0;
+	if (!g_turns.Active() || !GetGameClientRect(client)) return 0;
 	Combatant* now = g_turns.Current();
 	int n = 0;
 	for (auto& r : g_refs)

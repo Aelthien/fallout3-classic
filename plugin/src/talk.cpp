@@ -6,6 +6,7 @@
 // Fallout3.esm: Moira Brown, Three Dog, Lucas Simms, Dad, Amata, ...), the fully voiced characters,
 // as Fallout 1's heads were. Everyone else is talked to in the isometric view as before.
 #include "iso.h"
+#include "screen.h"
 #include "fose/GameMenus.h"
 #include "fose/GameInterface.h"
 #include "fose/GameTiles.h"
@@ -46,7 +47,7 @@ static bool Pointer(float* x, float* y)
 {
 	POINT cursor;
 	RECT client;
-	if (!GetCursorPos(&cursor) || !ScreenToClient(g_hwnd, &cursor) || !GetClientRect(g_hwnd, &client) || client.bottom <= 0) return false;
+	if (!GetCursorClientPos(cursor) || !GetGameClientRect(client) || client.bottom <= 0) return false;
 	*x = cursor.x * 960.0f / client.bottom;
 	*y = cursor.y * 960.0f / client.bottom;
 	return true;
@@ -95,7 +96,7 @@ static void ChoiceTick(Tile* branch)
 {
 	LogReplies(branch);
 	static bool downWas = false;
-	bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+	bool down = MouseButtonDown(VK_LBUTTON);
 	bool pressed = down && !downWas;
 	downWas = down;
 	std::string topic = pressed && branch ? HoveredTopic(branch) : "";

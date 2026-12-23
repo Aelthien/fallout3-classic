@@ -4,6 +4,7 @@
 // file (the "IsoBar" block that tools/build_menus.py adds to hud_main_menu.xml); this file fills it
 // and handles the mouse on it. Positions are read back from the layout, so they live in one place.
 #include "iso.h"
+#include "screen.h"
 #include "fose/GameTiles.h"
 #include "fose/GameMenus.h"
 #include "fose/GameInterface.h"
@@ -289,7 +290,7 @@ static void PipTabsTick()
 	static const struct { const char* tile; UInt32 page; const char* line; } kTabs[] = {
 		{ "IsoTabStats", kMenuType_Stats, "TapKey 59" }, { "IsoTabItems", kMenuType_Inventory, "TapKey 60" }, { "IsoTabData", kMenuType_Map, "TapKey 61" } };
 	static bool wasDown = false;
-	bool down = GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(VK_LBUTTON) & 0x8000);
+	bool down = GetForegroundWindow() == g_hwnd && MouseButtonDown(VK_LBUTTON);
 	bool pressed = down && !wasDown;
 	wasDown = down;
 	static Tile* failed = nullptr;	// the page the file could not be read into (not tried again, nor logged)
@@ -311,7 +312,7 @@ static void PipTabsTick()
 		if ((Trait(tabs, kTileValue_visible) != 0) != g_flatPipboy) SetNumber(tabs, kTileValue_visible, g_flatPipboy ? 1.0f : 0.0f);
 		RECT client;
 		POINT cursor;
-		if (!g_flatPipboy || !GetClientRect(g_hwnd, &client) || client.bottom <= 0 || !GetCursorPos(&cursor) || !ScreenToClient(g_hwnd, &cursor)) continue;
+		if (!g_flatPipboy || !GetGameClientRect(client) || client.bottom <= 0 || !GetCursorClientPos(cursor)) continue;
 		float units = 960.0f / client.bottom;	// the page's place is in units of a screen 960 high (main.cpp's PlacePipboyPages)
 		float bx = cursor.x * units - Trait(root, kTileValue_x) - Trait(glow, kTileValue_x) - Trait(tabs, kTileValue_x);
 		float by = cursor.y * units - Trait(root, kTileValue_y) - Trait(glow, kTileValue_y) - Trait(tabs, kTileValue_y);
@@ -545,7 +546,7 @@ static void FloatTick(Tile* root, bool show)
 		}
 	}
 	RECT client;
-	bool screen = show && on && GetClientRect(g_hwnd, &client) && client.bottom > 0;
+	bool screen = show && on && GetGameClientRect(client) && client.bottom > 0;
 	static int placedCount;	// lines placed this frame (see below)
 	placedCount = 0;
 	for (int i = 0; i < 4; ++i)
@@ -615,7 +616,7 @@ static void QuestLogTick(bool shown)
 	float distance;
 	const float* box = MinimapBox();
 	RECT client;
-	shown = shown && g_questLog && box && MinimapObjective(&quest, &objective, &distance) && GetClientRect(g_hwnd, &client) && client.bottom > 0;
+	shown = shown && g_questLog && box && MinimapObjective(&quest, &objective, &distance) && GetGameClientRect(client) && client.bottom > 0;
 	SetNumber(log, kTileValue_visible, shown ? 1.0f : 0.0f);
 	if (!shown) return;
 	char far_[32] = "";
@@ -682,7 +683,7 @@ void HudTick(const std::string& status)
 			&& !MenuVisible(kMenuType_Message);
 		SetNumber(hint, kTileValue_visible, showHint ? 1.0f : 0.0f);
 		RECT client;
-		if (showHint && GetClientRect(g_hwnd, &client) && client.bottom > 0)
+		if (showHint && GetGameClientRect(client) && client.bottom > 0)
 		{
 			float width = client.right * 960.0f / client.bottom;
 			SetNumber(hint, kTileValue_x, width - Trait(hint, kTileValue_width) - 18.0f);
@@ -694,7 +695,7 @@ void HudTick(const std::string& status)
 	// bar at the bottom middle, and the aim panel a little above the middle. Units: the screen is 960
 	// high and as wide as the window's shape says.
 	RECT client;
-	if (GetClientRect(g_hwnd, &client) && client.bottom > 0)
+	if (GetGameClientRect(client) && client.bottom > 0)
 	{
 		float width = client.right * 960.0f / client.bottom;
 		SetNumber(bar, kTileValue_x, (width - Trait(bar, kTileValue_width)) / 2);

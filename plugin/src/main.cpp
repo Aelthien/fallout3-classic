@@ -23,8 +23,23 @@
 #pragma comment(lib, "winmm.lib")	// timeBeginPeriod: the frame cap's Sleep(1) is 1 ms, not 15
 #include "watch.h"
 #include "iso.h"
+#include "screen.h"
 #include "nav.h"
 #include "zoom.h"
+
+static const bool* g_reloadedPass = nullptr;
+#ifdef GAME_NV
+struct ClassicCamera { float x, y, z, width, distance; const bool* pass; };
+static_assert(sizeof(ClassicCamera) == 24, "Classic camera message v1");
+static NVSEMessagingInterface* g_messages;
+static PluginHandle g_handle;
+static bool g_reloaded;
+static void OnNVSE(NVSEMessagingInterface::Message* InMessage)
+{
+	if (InMessage->type == NVSEMessagingInterface::kMessage_PostLoad)
+		g_reloaded = GetModuleHandleA("NewVegasReloaded.dll") != nullptr;
+}
+#endif
 
 static const UInt32 kPluginVersion = 1;
 static const UINT_PTR kTimerId = 0x150;
@@ -32,7 +47,8 @@ static const UINT_PTR kTimerId = 0x150;
 std::string g_gameDir;	// the game folder, ending in a backslash
 static FILE* g_log = nullptr;
 static WNDPROC g_oldWndProc = nullptr;
-static bool g_keepActive = false;	// tests only ("!keepactive"): hide focus loss from the game
+static bool g_keepActive = false;
+static DWORD g_lastWindowWheel;
 
 void Log(const char* fmt, ...)
 {
@@ -160,7 +176,7 @@ static HCURSOR OwnCursor()
 	static HCURSOR arrow = nullptr, target = nullptr;
 	static bool loaded = false;
 	RECT client;
-	if (!loaded && GetClientRect(g_hwnd, &client) && client.bottom > 0)
+	if (!loaded && GetGameClientRect(client) && client.bottom > 0)
 	{
 		loaded = true;
 		int size = (std::max)(32L, client.bottom / 27);
@@ -671,7 +687,7 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 	g_wantForward = false;
 	// The right button's press, followed every frame so that a release outside a fight is not missed.
 	static bool rightWas = false;
-	bool rightDown = GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+	bool rightDown = GetForegroundWindow() == g_hwnd && MouseButtonDown(VK_RBUTTON);
 	bool rightPressed = rightDown && !rightWas;
 	rightWas = rightDown;
 	if (g_isoOrthoWidth <= 0 || MenuMode())
@@ -707,8 +723,8 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 
 	POINT cursor;
 	RECT client;
-	bool haveCursor = GetForegroundWindow() == g_hwnd && GetCursorPos(&cursor) && ScreenToClient(g_hwnd, &cursor)
-		&& GetClientRect(g_hwnd, &client) && cursor.x >= 0 && cursor.y >= 0 && cursor.x < client.right && cursor.y < client.bottom;
+	bool haveCursor = GetForegroundWindow() == g_hwnd && GetCursorClientPos(cursor)
+		&& GetGameClientRect(client) && cursor.x >= 0 && cursor.y >= 0 && cursor.x < client.right && cursor.y < client.bottom;
 	if (haveCursor)
 	{
 		float halfWidth = g_isoOrthoWidth / 2;
@@ -728,7 +744,7 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 		memcpy(g_cursorRay, origin, sizeof origin);	// for "!drawn here"
 		memcpy(g_cursorRay + 3, dir, 3 * sizeof(float));
 
-		bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+		bool down = MouseButtonDown(VK_LBUTTON);
 		static bool wasDown = false;
 		static DWORD lastPlan = 0;
 		static bool holdWalk = false;	// the press was a walk order on the ground: holding keeps walking at the cursor
@@ -831,7 +847,7 @@ static float g_ghostFloorZ = -1e30f;	// a ghost's part below this (the player's 
 bool WorldToScreen(const float p[3], POINT* out)
 {
 	RECT client;
-	if (!g_iso || g_isoOrthoWidth <= 0 || !GetClientRect(g_hwnd, &client)) return false;
+	if (!g_iso || g_isoOrthoWidth <= 0 || !GetGameClientRect(client)) return false;
 	const float deg = 3.14159265f / 180;
 	float sy = sinf(g_isoYaw * deg), cy = cosf(g_isoYaw * deg);
 	float sp = sinf(g_isoPitch * deg), cp = cosf(g_isoPitch * deg);
@@ -1232,10 +1248,10 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		memcpy(node + 0x58, face, sizeof(face));
 		RECT client;
 		UInt8* camera = WorldCamera();
-		if (camera && GetClientRect(g_hwnd, &client) && client.right > 0)
+		if (camera && GetGameClientRect(client) && client.right > 0)
 		{
 			float* f = (float*)(camera + 0xDC);
-			TalkFrustum((float)client.bottom / client.right, &f[0], &f[1], &f[2], &f[3], &f[4], &f[5]);
+			TalkFrustum(ClientAspect(), &f[0], &f[1], &f[2], &f[3], &f[4], &f[5]);
 			camera[0xF4] = 0;
 		}
 	}
@@ -1301,7 +1317,7 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 				if (dz != 0)
 				{
 					*(SInt32*)(input + 0x1B2C) = 0;
-					NudgeZoom((float)dz / 120.0f);
+					if (!g_lastWindowWheel || GetTickCount() - g_lastWindowWheel > 100) NudgeZoom((float)dz / 120.0f);
 				}
 			}
 		}
@@ -1320,16 +1336,24 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		// view stayed in perspective with only SetViewFrustumHook in place), so it is also written here.
 		RECT client;
 		UInt8* camera = WorldCamera();
-		if (g_isoOrthoWidth > 0 && camera && GetClientRect(g_hwnd, &client) && client.right > 0)
+		if (g_isoOrthoWidth > 0 && camera && GetGameClientRect(client) && client.right > 0)
 		{
 			float* f = (float*)(camera + 0xDC);	// left, right, top, bottom, near, far, then the ortho flag
 			f[1] = g_isoOrthoWidth / 2;
 			f[0] = -f[1];
-			f[2] = f[1] * client.bottom / client.right;
+			f[2] = f[1] * ClientAspect();
 			f[3] = -f[2];
 			f[4] = 10;
 			f[5] = g_isoDistance * 4;
 			camera[0xF4] = 1;
+#ifdef GAME_NV
+			if (g_reloaded)
+			{
+				ClassicCamera focus = { player->posX, player->posY, followZ + kTargetHeight, g_isoOrthoWidth, back, nullptr };
+				g_messages->Dispatch(g_handle, 0x49534F31, &focus, sizeof(focus), "NewVegasReloaded");
+				g_reloadedPass = focus.pass;
+			}
+#endif
 		}
 		// The player looks level, the way it walks: a look up or down kept from the first-person hop (F)
 		// stayed on the body, which walked about gazing at the ceiling or its feet (user, 2026-12-16). The
@@ -1361,14 +1385,14 @@ struct CamFrustum { float left, right, top, bottom, nearPlane, farPlane; UInt8 o
 static void __fastcall SetViewFrustumHook(UInt8* camera, void*, const CamFrustum* frustum)
 {
 	CamFrustum iso;
-	if (g_iso && camera == WorldCamera() && !MenuVisible(kMenuType_RaceSex) && TalkFrustum(frustum->top / frustum->right, &iso.left, &iso.right, &iso.top, &iso.bottom, &iso.nearPlane, &iso.farPlane))
+	if (g_iso && camera == WorldCamera() && !MenuVisible(kMenuType_RaceSex) && TalkFrustum(ClientAspect(), &iso.left, &iso.right, &iso.top, &iso.bottom, &iso.nearPlane, &iso.farPlane))
 	{
 		iso.ortho = 0;
 		frustum = &iso;
 	}
 	else if (g_iso && g_isoOrthoWidth > 0 && camera == WorldCamera() && !MenuVisible(kMenuType_RaceSex))
 	{
-		float aspect = frustum->top / frustum->right;	// the engine's own height/width ratio
+		float aspect = ClientAspect();
 		iso.right = g_isoOrthoWidth / 2;
 		iso.left = -iso.right;
 		iso.top = iso.right * aspect;
@@ -1428,14 +1452,19 @@ static void SyncMenuCursor()
 	POINT cursor;
 	RECT client;
 	float width = (float)*(int*)G(0x00F4CC4C, 0x0118947C), height = (float)*(int*)G(0x00F4CC50, 0x01189480);	// the size the manager works in, pixels
-	if (!g_pointerMenu || !node || width <= 0 || height <= 0 || !GetCursorPos(&cursor) || !ScreenToClient(g_hwnd, &cursor)
-		|| !GetClientRect(g_hwnd, &client) || client.right <= 0 || client.bottom <= 0) return;
-	float x = cursor.x * width / client.right, y = cursor.y * height / client.bottom;
+	if (!g_pointerMenu || !node || width <= 0 || height <= 0 || !GetCursorClientPos(cursor)
+		|| !GetGameClientRect(client) || client.right <= 0 || client.bottom <= 0) return;
+	float x = (float)cursor.x, y = (float)cursor.y;
+	ClientToRender(x, y, (int)width, (int)height);
+#ifdef GAME_NV
+	((void (__thiscall*)(void*, float, float))0x007151B0)(manager, x / width, y / height);
+#else
 	float menuX = (x - width / 2) * 960 / height, menuZ = (height / 2 - y) * 960 / height;
 	*(float*)(node + 0x58) = menuX;
 	*(float*)(node + 0x60) = menuZ;
 	*(float*)(manager + 0x2C) = menuX;
 	*(float*)(manager + 0x34) = menuZ;
+#endif
 	*(float*)(manager + 0x38) = x;
 	*(float*)(manager + 0x40) = y;
 	// The world map's marker hover reads its own copy, in pixels (MapMenu update 0x00666E00 through
@@ -1462,7 +1491,7 @@ static void PlacePipboyPages()
 #endif
 	};
 	RECT client;
-	float width = GetClientRect(g_hwnd, &client) && client.bottom > 0 ? client.right * 960.0f / client.bottom : 1280;
+	float width = GetGameClientRect(client) && client.bottom > 0 ? client.right * 960.0f / client.bottom : 1280;
 	for (const auto& page : pages)
 	{
 		Menu* menu = MenuVisible(page.type) ? (Menu*)InterfaceManager::GetMenuByType(page.type) : nullptr;
@@ -2032,7 +2061,7 @@ static void DrawFoeArrows(IDirect3DDevice9* d)
 	int n = shown ? CombatFoesOffScreen(at, acting, 32) : 0;
 	IDirect3DSurface9* back = nullptr;
 	D3DSURFACE_DESC desc;
-	if (!shown || !GetClientRect(g_hwnd, &client) || client.right <= 0 || FAILED(d->GetRenderTarget(0, &back)) || !back) return;
+	if (!shown || !GetGameClientRect(client) || client.right <= 0 || FAILED(d->GetRenderTarget(0, &back)) || !back) return;
 	HRESULT got = back->GetDesc(&desc);
 	back->Release();
 	if (FAILED(got)) return;
@@ -2112,6 +2141,7 @@ static void DrawFoeArrows(IDirect3DDevice9* d)
 static UInt32 g_framesShown = 0;	// for "!fps"
 static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* fromRect, const RECT* toRect, HWND window, const RGNDATA* dirty)
 {
+	UpdateRenderSize(d);
 	++g_framesShown;
 	DrawFoeArrows(d);
 	static LARGE_INTEGER freq, first, next;
@@ -2152,7 +2182,7 @@ struct LiftCut
 		device->GetRenderState(D3DRS_CLIPPLANEENABLE, &planes);
 		device->SetRenderState(D3DRS_CLIPPLANEENABLE, planes & ~D3DCLIPPLANE1);
 	}
-	~LiftCut() { if (lifted) device->SetRenderState(D3DRS_CLIPPLANEENABLE, planes | D3DCLIPPLANE1); }
+	~LiftCut() { if (lifted) device->SetRenderState(D3DRS_CLIPPLANEENABLE, planes); }
 };
 // The game's particles (fire, smoke, sparks: PARTICLE.vso in the shader packages) put each quad's corners
 // in clip space as offset * ScaleAdjust (c14.xy) + the centre, and leave it to the divide by w (the depth) to
@@ -2187,9 +2217,14 @@ static HRESULT __stdcall SetVertexShaderHook(IDirect3DDevice9* d, IDirect3DVerte
 	}
 	return g_origSetVertexShader(d, shader);
 }
-static void ParticleScale(IDirect3DDevice9* d)
+struct ParticleScale
 {
-	if (!g_particleShader || !g_isoCamOn) return;
+	IDirect3DDevice9* device;
+	float previous[4];
+	~ParticleScale() { if (device) device->SetVertexShaderConstantF(14, previous, 1); }
+	explicit ParticleScale(IDirect3DDevice9* d) : device(nullptr)
+	{
+	if (!g_particleShader || !g_isoCamOn || FAILED(d->GetVertexShaderConstantF(14, previous, 1))) return;
 	const CamFrustum& f = g_ringCam.frustum;
 	float scale[4] = { 2 / (f.right - f.left), 2 / (f.top - f.bottom), 0, 0 };
 	static bool logged = false;
@@ -2200,13 +2235,15 @@ static void ParticleScale(IDirect3DDevice9* d)
 		Log("renderer: particle scale %.4f %.4f with the isometric camera (the game's %.4f %.4f)", scale[0], scale[1], was[0], was[1]);
 		logged = true;
 	}
-	d->SetVertexShaderConstantF(14, scale, 1);
-}
+	if (SUCCEEDED(d->SetVertexShaderConstantF(14, scale, 1))) device = d;
+	}
+};
 
 static HRESULT __stdcall DrawHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT start, UINT count)
 {
+	if (g_reloadedPass && *g_reloadedPass) return g_origDraw(d, type, start, count);
 	LiftCut lift(d, count);
-	ParticleScale(d);
+	ParticleScale scale(d);
 	return g_origDraw(d, type, start, count);
 }
 // A ghost must not write depth: the edge glow on the player (an effect drawn later, tested against the depth
@@ -2217,8 +2254,9 @@ static HRESULT __stdcall DrawHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UI
 static int g_ghostDraws = 0;	// such draws since the last camera set-up (debug "!camdbg")
 static HRESULT __stdcall DrawIndexedHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start, UINT count)
 {
+	if (g_reloadedPass && *g_reloadedPass) return g_origDrawIndexed(d, type, base, minIndex, vertices, start, count);
 	LiftCut lift(d, count);
-	ParticleScale(d);
+	ParticleScale scale(d);
 	DWORD blend = FALSE, write = FALSE;
 	if (g_iso && OccludersGhosting() && SUCCEEDED(d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend)) && blend
 		&& SUCCEEDED(d->GetRenderState(D3DRS_ZWRITEENABLE, &write)) && write)
@@ -2254,12 +2292,14 @@ static HRESULT __stdcall DrawIndexedHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE t
 }
 static HRESULT __stdcall DrawUPHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT count, const void* data, UINT stride)
 {
+	if (g_reloadedPass && *g_reloadedPass) return g_origDrawUP(d, type, count, data, stride);
 	LiftCut lift(d, count);
 	return g_origDrawUP(d, type, count, data, stride);
 }
 static HRESULT __stdcall DrawIndexedUPHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT count,
 	const void* indices, D3DFORMAT format, const void* data, UINT stride)
 {
+	if (g_reloadedPass && *g_reloadedPass) return g_origDrawIndexedUP(d, type, minIndex, vertices, count, indices, format, data, stride);
 	LiftCut lift(d, count);
 	return g_origDrawIndexedUP(d, type, minIndex, vertices, count, indices, format, data, stride);
 }
@@ -2297,7 +2337,7 @@ static bool InstallRendererHook(bool patch)
 		g_origSetVertexShader = (SetVertexShader_t)draw[92];
 		SafeWrite32((UInt32)&draw[92], (UInt32)SetVertexShaderHook);
 	}
-	return true;
+	return sane;
 }
 
 // ---- player shots go to the chosen target ------------------------------------------
@@ -3727,7 +3767,7 @@ static void DebugCommand(const char* command)
 				g_isoCutHeight > 0 ? player->posZ + g_isoCutHeight : 1e9f, sqrtf(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]));
 			POINT cursor = {}, screen = {}, drawn = {};
 			RECT client = {};
-			GetCursorPos(&screen); cursor = screen; ScreenToClient(g_hwnd, &cursor); GetClientRect(g_hwnd, &client);
+			GetCursorPos(&screen); cursor = screen; ScreenToClient(g_hwnd, &cursor); GetGameClientRect(client);
 			WorldToScreen(b, &drawn);
 			Log("  pick: cursor screen (%ld %ld) client (%ld %ld), client size %ld x %ld, foreground %d; its shape drawn at (%ld %ld)",
 				screen.x, screen.y, cursor.x, cursor.y, client.right, client.bottom, GetForegroundWindow() == g_hwnd, drawn.x, drawn.y);
@@ -3749,7 +3789,7 @@ static void DebugCommand(const char* command)
 		long px = 0, py = 0;
 		RECT client;
 		float reach = g_isoDistance + 200;
-		if (sscanf(command, "drawn at %ld %ld", &px, &py) == 2 && GetClientRect(g_hwnd, &client) && client.right > 0)
+		if (sscanf(command, "drawn at %ld %ld", &px, &py) == 2 && GetGameClientRect(client) && client.right > 0)
 		{
 			float sy = sinf(g_isoYaw * deg), cy = cosf(g_isoYaw * deg), sp = sinf(g_isoPitch * deg), cp = cosf(g_isoPitch * deg);
 			float right[3] = { cy, -sy, 0 }, up[3] = { sy * sp, cy * sp, cp };
@@ -4113,6 +4153,9 @@ struct HeldSetting
 
 static void Tick()
 {
+#ifdef GAME_NV
+	UpdateMouseDevice();
+#endif
 	if (!g_mainThread) { g_mainThread = GetCurrentThreadId(); CloseHandle(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr)); }
 	g_lastBeat = GetTickCount();
 	MarkRunning();
@@ -4184,7 +4227,7 @@ static void Tick()
 	// +0x114). Its own press handler (0x0065D280), which stores them, is not reached on the flat page,
 	// so the stale values made every click count as a drag. Stored here on the press instead.
 	static bool mapPressWas = false;
-	bool mapPress = g_iso && MenuVisible(kMenuType_Map) && !MenuVisible(kMenuType_Message) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000);
+	bool mapPress = g_iso && MenuVisible(kMenuType_Map) && !MenuVisible(kMenuType_Message) && MouseButtonDown(VK_LBUTTON);
 	if (mapPress && !mapPressWas)
 	{
 		UInt8* menu = (UInt8*)InterfaceManager::GetMenuByType(kMenuType_Map);
@@ -4223,7 +4266,7 @@ static void Tick()
 	// "how many?" itself.
 	static bool dropPressWas = false;
 	bool dropPress = g_flatPipboy && MenuVisible(kMenuType_Inventory) && !MenuVisible(kMenuType_Quantity)
-		&& GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+		&& GetForegroundWindow() == g_hwnd && MouseButtonDown(VK_RBUTTON);
 	if (dropPress && !dropPressWas)
 		if (Menu* items = (Menu*)InterfaceManager::GetMenuByType(kMenuType_Inventory))
 		{
@@ -4267,7 +4310,7 @@ static void Tick()
 	// Not on the release itself: given back in the frame the button came up, a press held half a second still
 	// fired once in Fallout 3 (12/188 to 11/188; a 150 ms click did not), so the button must stay up a while.
 	static DWORD buttonUpSince = 0;
-	if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) buttonUpSince = 0;
+	if (MouseButtonDown(VK_LBUTTON)) buttonUpSince = 0;
 	else if (!buttonUpSince) buttonUpSince = GetTickCount();
 	if (g_attackOnRelease && (g_iso || (buttonUpSince && GetTickCount() - buttonUpSince > 300)))
 	{
@@ -4344,6 +4387,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		SetTimer(hwnd, kTimerId, 16, nullptr);	// must be called on the window's own thread
 		Log("tick timer set on thread %lu", GetCurrentThreadId());
 	}
+#ifdef GAME_NV
+	if (msg == WM_SIZE && wp != SIZE_MINIMIZED) ResizeRenderChild(hwnd);
+	RecordButton(msg, wp);
+	if (g_keepActive)
+	{
+		if (msg == WM_SETFOCUS || msg == WM_CAPTURECHANGED) return 0;
+		if (msg == WM_NCACTIVATE && !wp) return DefWindowProcA(hwnd, msg, TRUE, lp);
+		if (msg == WM_MOUSEACTIVATE) return MA_ACTIVATE;
+	}
+#endif
 	if (g_keepActive && ((msg == WM_ACTIVATEAPP && !wp) || (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) || msg == WM_KILLFOCUS))
 		return 0;
 	if (msg == WM_TIMER && wp == kTimerId)
@@ -4354,9 +4407,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	if (msg == WM_MOUSEWHEEL && g_iso && g_isoBaseWidth > 0 && !MenuMode())
 	{
 		UInt8* input = *(UInt8**)G(0x011795C4, 0x011F35CC);
-		bool hasDiMouse = input && !IsBadReadPtr(input + 0x30, 4) && *(void**)(input + 0x30) != nullptr;
+		bool hasDiMouse = G(true, false) && input && !IsBadReadPtr(input + 0x30, 4) && *(void**)(input + 0x30) != nullptr;
 		if (!hasDiMouse)
 		{
+			g_lastWindowWheel = GetTickCount();
 			NudgeZoom((float)GET_WHEEL_DELTA_WPARAM(wp) / 120.0f);
 			return 0;
 		}
@@ -4529,6 +4583,15 @@ __declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 #endif
 	if (!g_commands) Log("no command table from the script extender (FOSE before 1.3 beta 1?): conditions from the game's own table");
 	LoadConfig();
+#ifdef GAME_NV
+	std::string settings = g_gameDir + PLUGIN_DIR "isometric.ini";
+	ConfigureDisplay(settings.c_str());
+	g_keepActive = GetPrivateProfileIntA("Input", "KeepActive", 1, settings.c_str()) != 0;
+	InstallWindowInput(g_keepActive);
+	g_handle = se->GetPluginHandle();
+	g_messages = static_cast<NVSEMessagingInterface*>(se->QueryInterface(kInterface_Messaging));
+	if (g_messages) g_messages->RegisterListener(g_handle, "NVSE", OnNVSE);
+#endif
 	CloseHandle(CreateThread(nullptr, 0, HookWindowThread, nullptr, 0, nullptr));
 	return true;
 }
