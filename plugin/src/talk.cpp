@@ -48,7 +48,7 @@ static bool Pointer(float* x, float* y)
 	POINT cursor;
 	RECT client;
 	if (!GetCursorClientPos(cursor) || !GetGameClientRect(client) || client.bottom <= 0) return false;
-	*x = cursor.x * 960.0f / client.bottom;
+	*x = cursor.x * MenuWidth(client) / client.right;
 	*y = cursor.y * 960.0f / client.bottom;
 	return true;
 }

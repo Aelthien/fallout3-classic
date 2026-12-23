@@ -1172,6 +1172,7 @@ static void SunFollowView(bool on)
 	static UInt8* light = nullptr;
 	static float real[9], written[3];
 	static bool turned = false;
+	if (!on && !turned) return;
 	UInt8* scene = *(UInt8**)G(0x0116EFB8, 0x011F91C8);
 	UInt8* holder = scene ? *(UInt8**)(scene + 0xE0) : nullptr;
 	UInt8* now = holder ? *(UInt8**)(holder + 0xF8) : nullptr;
@@ -1210,6 +1211,12 @@ static void SunFollowView(bool on)
 // The sky writes the sun's rotation into the light in the Sun's update (vtable 0x00DE804C, slot 3 =
 // 0x00580050, thiscall with two arguments), after the camera's: turned from the camera hook, the light was
 // put back before it was drawn (2026-12-17). So it is turned straight after that write.
+// Preserve the game's sun, cell lighting and image space in New Vegas, including with older INIs.
+#ifdef GAME_NV
+static bool g_classicLighting = false;
+#else
+static constexpr bool g_classicLighting = true;
+#endif
 static bool g_sunFollows = false;	// set by the camera hook each frame
 static void __fastcall SunUpdateHook(void* sun, void*, void* a, void* b)
 {
@@ -1373,7 +1380,7 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 			RoofTick(player, toCamera);
 		}
 	}
-	g_sunFollows = g_iso && !headShot && player && player->parentCell && !(*((UInt8*)player->parentCell + 0x24) & 1) && !MenuVisible(kMenuType_RaceSex);
+	g_sunFollows = g_classicLighting && g_iso && !headShot && player && player->parentCell && !(*((UInt8*)player->parentCell + 0x24) & 1) && !MenuVisible(kMenuType_RaceSex);
 	((void (__thiscall*)(UInt8*, void*))G(0x008264C0, 0x00A59C60))(node, updateData);
 }
 
@@ -1425,8 +1432,6 @@ static void __fastcall SetViewFrustumHook(UInt8* camera, void*, const CamFrustum
 // Found in the cursor mover 0x0061F8C0: the cursor tile is the manager's +0x28, its node +0x2C, the
 // node's local x and z (+0x58, +0x60) are menu units from the screen centre (the screen is 960 high),
 // copies at manager +0x2C and +0x34, and +0xED says the mouse has moved.
-// shortcut: while the mouse moves, the game adds that frame's movement before this overwrites it, so
-// the tested point trails by a frame; exact once the mouse rests.
 bool g_flatPipboy = false;	// a Pip-Boy page is open and drawn flat (set by Tick)
 // A menu whose clicks follow the Windows pointer, copied into the game's cursor: the flat Pip-Boy pages
 // and the dialogue screen, where the game's own cursor is not drawn (set by Tick).
@@ -1444,6 +1449,11 @@ static Tile* FindTile(Tile* tile, const char* name, int depth)
 	return nullptr;
 }
 
+#ifdef GAME_NV
+static bool g_absoluteMenu = true;
+static bool g_cursorHooked = false;
+#endif
+
 static void SyncMenuCursor()
 {
 	UInt8* manager = *(UInt8**)G(0x01075B24, 0x011D8A80);
@@ -1452,8 +1462,14 @@ static void SyncMenuCursor()
 	POINT cursor;
 	RECT client;
 	float width = (float)*(int*)G(0x00F4CC4C, 0x0118947C), height = (float)*(int*)G(0x00F4CC50, 0x01189480);	// the size the manager works in, pixels
-	if (!g_pointerMenu || !node || width <= 0 || height <= 0 || !GetCursorClientPos(cursor)
+#ifdef GAME_NV
+	if (!g_absoluteMenu || GetForegroundWindow() != g_hwnd) return;
+#else
+	if (!g_pointerMenu) return;
+#endif
+	if (!node || width <= 0 || height <= 0 || !GetCursorClientPos(cursor)
 		|| !GetGameClientRect(client) || client.right <= 0 || client.bottom <= 0) return;
+	if (!PtInRect(&client, cursor)) return;
 	float x = (float)cursor.x, y = (float)cursor.y;
 	ClientToRender(x, y, (int)width, (int)height);
 #ifdef GAME_NV
@@ -1474,6 +1490,42 @@ static void SyncMenuCursor()
 	manager[0xED] = 1;
 }
 
+#ifdef GAME_NV
+static void __fastcall UpdateMenuPointer(void* InManager, void*)
+{
+	if (!g_absoluteMenu || !g_hwnd || InManager != *(void**)0x011D8A80)
+	{
+		((void (__thiscall*)(void*))0x007118D0)(InManager);
+		return;
+	}
+	UInt8* input = *(UInt8**)0x011F35CC;
+	if (input)
+	{
+		// Current and previous DIMOUSESTATE2 X/Y. Retain wheel and buttons.
+		memset(input + 0x1B24, 0, 2 * sizeof(LONG));
+		memset(input + 0x1B38, 0, 2 * sizeof(LONG));
+	}
+	SyncMenuCursor();
+}
+
+static void InstallMenuPointer()
+{
+	// Only replace Idle's UpdateCursor call before menu picking. Leave cursor creation alone.
+	UInt32 call = 0;
+	for (UInt32 address = 0x0070C4A0; address + 5 <= 0x0070EC00; ++address)
+	{
+		if (*(UInt8*)address != 0xE8 || address + 5 + *(UInt32*)(address + 1) != 0x007118D0) continue;
+		if (call) { Log("input: ambiguous cursor call, using draw-time sync"); return; }
+		call = address;
+	}
+	if (!call) { Log("input: cursor call unavailable, using draw-time sync"); return; }
+	WriteRelCall(call, (UInt32)UpdateMenuPointer);
+	FlushInstructionCache(GetCurrentProcess(), (void*)call, 5);
+	g_cursorHooked = true;
+	Log("input: menu pointer before hit-testing at %08lX", call);
+}
+#endif
+
 // The Pip-Boy's pages (1024 x 768 units each) are laid out for the 3D Pip-Boy's screen, from the top-left
 // corner. Drawn flat while the mode is on they are centred on the screen instead, and put back for the
 // 3D Pip-Boy (first person, F): centred in the menu files themselves, they slid off its screen there
@@ -1491,7 +1543,7 @@ static void PlacePipboyPages()
 #endif
 	};
 	RECT client;
-	float width = GetGameClientRect(client) && client.bottom > 0 ? client.right * 960.0f / client.bottom : 1280;
+	float width = GetGameClientRect(client) && client.bottom > 0 ? MenuWidth(client) : 1280;
 	for (const auto& page : pages)
 	{
 		Menu* menu = MenuVisible(page.type) ? (Menu*)InterfaceManager::GetMenuByType(page.type) : nullptr;
@@ -1518,7 +1570,11 @@ static void BeforeMenus()
 {
 	if (GetCurrentThreadId() != g_mainThread) return;
 	RingFrameEnd();
+#ifdef GAME_NV
+	if (!g_cursorHooked) SyncMenuCursor();
+#else
 	SyncMenuCursor();
+#endif
 	PlacePipboyPages();
 	HudBeforeDraw();
 }
@@ -2775,6 +2831,10 @@ static void LoadConfig(bool reload = false)
 	g_config.fogNear = num("Interior", "FogNear", 20000);
 	g_config.fogFar = num("Interior", "FogFar", 60000);
 	g_fadeIndoors = num("Camera", "FadeIndoors", 1) != 0;
+#ifdef GAME_NV
+	g_classicLighting = num("Camera", "ClassicLighting", 0) != 0;
+	Log("mode: using %s lighting", g_classicLighting ? "Classic" : "game");
+#endif
 	g_config.classicLook = num("Camera", "ClassicLook", 1) != 0;
 	g_config.keyToggle = key("Toggle", VK_F8);
 	g_config.keyFirstPerson = key("FirstPerson", 0x46);
@@ -2931,7 +2991,7 @@ static bool ApplyCellSettings(UInt8* cell)
 	RestoreCellLight();
 	UInt8* light = *(UInt8**)(cell + G(0x44, 0x48));
 	bool interior = (*(UInt32*)(cell + 0x24) & 1) && light;
-	if (interior)
+	if (interior && g_classicLighting)
 	{
 		BrightenLight(light);
 		if (UInt8* lightTemplate = *(UInt8**)(cell + 0xD8)) BrightenLight(lightTemplate + 0x18);
@@ -2940,7 +3000,7 @@ static bool ApplyCellSettings(UInt8* cell)
 	g_isoBaseWidth = interior ? g_config.interiorWidth : g_config.width;
 	g_isoOrthoWidth = g_isoBaseWidth * g_zoomFactor;
 	g_isoCutHeight = interior ? g_config.cutHeight : 0;
-	ApplyLook(g_config.classicLook && !interior);
+	ApplyLook(g_classicLighting && g_config.classicLook && !interior);
 	return interior;
 }
 
@@ -3018,8 +3078,8 @@ static void LightCards(TESObjectCELL* hideIn)
 static void SetupForCell(PlayerCharacter* player)
 {
 	UInt8* cell = (UInt8*)player->parentCell;
-	if (cell != g_setupCell) LightCards(nullptr);
-	if (cell && (*(UInt32*)(cell + 0x24) & 1)) LightCards(player->parentCell);
+	if (cell != g_setupCell || !g_classicLighting) LightCards(nullptr);
+	if (g_classicLighting && cell && (*(UInt32*)(cell + 0x24) & 1)) LightCards(player->parentCell);
 	if (cell == g_setupCell) return;
 	static bool wasInterior = false;
 	bool border = g_setupCell && !wasInterior && !(*(UInt32*)(cell + 0x24) & 1);
@@ -4212,6 +4272,13 @@ static void Tick()
 	// strafes for its own walking: only W turned a lock (Anchorage's Field Storage, 2026-11-25). Given
 	// back while the lock-picking screen is open.
 	bool wantLockKeys = g_iso && MenuVisible(kMenuType_LockPick);
+#ifdef GAME_NV
+	bool menu = MenuMode() || MenuVisible(kMenuType_Start) || g_pointerMenu;
+	bool relative = MenuVisible(kMenuType_LockPick) || MenuVisible(kMenuType_Computers)
+		|| MenuVisible(kMenuType_Hacking) || (page && !g_iso && !MenuVisible(kMenuType_Start));
+	g_absoluteMenu = menu && !relative;
+	SetFreePointer(g_absoluteMenu || (g_iso && !relative));
+#endif
 	if (wantLockKeys != g_lockKeys)
 	{
 		g_lockKeys = wantLockKeys;
@@ -4389,6 +4456,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	}
 #ifdef GAME_NV
 	if (msg == WM_SIZE && wp != SIZE_MINIMIZED) ResizeRenderChild(hwnd);
+	if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wp)) ClearMouseInput();
 	RecordButton(msg, wp);
 	if (g_keepActive)
 	{
@@ -4406,6 +4474,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	}
 	if (msg == WM_MOUSEWHEEL && g_iso && g_isoBaseWidth > 0 && !MenuMode())
 	{
+#ifdef GAME_NV
+		if (!PointerInsideGame()) return 0;
+#endif
 		UInt8* input = *(UInt8**)G(0x011795C4, 0x011F35CC);
 		bool hasDiMouse = G(true, false) && input && !IsBadReadPtr(input + 0x30, 4) && *(void**)(input + 0x30) != nullptr;
 		if (!hasDiMouse)
@@ -4588,6 +4659,7 @@ __declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 	ConfigureDisplay(settings.c_str());
 	g_keepActive = GetPrivateProfileIntA("Input", "KeepActive", 1, settings.c_str()) != 0;
 	InstallWindowInput(g_keepActive);
+	InstallMenuPointer();
 	g_handle = se->GetPluginHandle();
 	g_messages = static_cast<NVSEMessagingInterface*>(se->QueryInterface(kInterface_Messaging));
 	if (g_messages) g_messages->RegisterListener(g_handle, "NVSE", OnNVSE);

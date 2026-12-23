@@ -37,6 +37,21 @@ float ClientAspect()
 	return renderWidth ? (float)renderHeight / renderWidth : .75f;
 }
 
+float MenuWidth(const RECT& InClient)
+{
+#ifdef GAME_NV
+	int w = *(int*)0x0118947C, h = *(int*)0x01189480;
+	if (w > 0 && h > 0) return 960.0f * w / h;
+#endif
+	return InClient.bottom > 0 ? 960.0f * InClient.right / InClient.bottom : 1280.0f;
+}
+
+float MenuScaleX()
+{
+	RECT client;
+	return GetGameClientRect(client) ? MenuWidth(client) / client.right : 1.0f;
+}
+
 void UpdateRenderSize(IDirect3DDevice9* InDevice)
 {
 	D3DVIEWPORT9 view = {};

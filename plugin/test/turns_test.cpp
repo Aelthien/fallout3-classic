@@ -6,6 +6,7 @@
 
 #define CHECK(x) do { if (!(x)) { printf("turns_test FAILED line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
+int mouse_test();
 int nav_test();	// nav_test.cpp
 
 static Combatant C(unsigned id, int team, int sequence, float ap) { return { id, team, sequence, ap, 0, false }; }
@@ -88,5 +89,6 @@ int main()
 	CHECK(SmoothZoom(1.00f, 1.0002f, 0.016f) == 1.0002f);
 
 	printf("turns_test: all checks passed\n");
+	if (mouse_test()) return 1;
 	return nav_test();
 }

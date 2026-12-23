@@ -27,7 +27,7 @@ set(FOSE_SRC
 )
 
 # Pure-logic self-check: built first and run; a failed check fails the build.
-add_executable(turns_test test/turns_test.cpp test/nav_test.cpp)
+add_executable(turns_test test/turns_test.cpp test/nav_test.cpp test/mouse_test.cpp)
 add_custom_command(TARGET turns_test POST_BUILD COMMAND turns_test)
 
 set(PLUGIN_SRC src/main.cpp src/screen.cpp src/minimap.cpp src/watch.cpp src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp src/version.rc)

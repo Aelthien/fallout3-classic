@@ -260,7 +260,7 @@ bool HudMouse(float x, float y, float clientHeight, bool pressed)
 		static std::vector<std::string> rows;
 		if (rows.empty()) for (int i = 0; i < kAimRows; ++i) rows.push_back("IsoAimRow" + std::to_string(i));
 		bool onPanel;
-		int row = ButtonAt(aim, rows, x * units, y * units, &onPanel);
+		int row = ButtonAt(aim, rows, x * MenuScaleX(), y * units, &onPanel);
 		if (pressed && row >= 0) CombatAimChoose(row);
 		else if (pressed) CombatAimCancel();
 		return true;
@@ -269,7 +269,7 @@ bool HudMouse(float x, float y, float clientHeight, bool pressed)
 	static std::vector<std::string> names;
 	if (names.empty()) for (const auto& button : kButtons) names.push_back(button.tile);
 	bool onBar;
-	int at = ButtonAt(bar, names, x * units, y * units, &onBar);
+	int at = ButtonAt(bar, names, x * MenuScaleX(), y * units, &onBar);
 	if (at >= 0 && pressed)
 	{
 		if (kButtons[at].line) g_pending = kButtons[at].line;
@@ -314,7 +314,7 @@ static void PipTabsTick()
 		POINT cursor;
 		if (!g_flatPipboy || !GetGameClientRect(client) || client.bottom <= 0 || !GetCursorClientPos(cursor)) continue;
 		float units = 960.0f / client.bottom;	// the page's place is in units of a screen 960 high (main.cpp's PlacePipboyPages)
-		float bx = cursor.x * units - Trait(root, kTileValue_x) - Trait(glow, kTileValue_x) - Trait(tabs, kTileValue_x);
+		float bx = cursor.x * MenuWidth(client) / client.right - Trait(root, kTileValue_x) - Trait(glow, kTileValue_x) - Trait(tabs, kTileValue_x);
 		float by = cursor.y * units - Trait(root, kTileValue_y) - Trait(glow, kTileValue_y) - Trait(tabs, kTileValue_y);
 		for (const auto& tab : kTabs)
 		{
@@ -361,7 +361,7 @@ static void AimPanelTick()
 		SetText(row, "hit", std::to_string(rows[i].second) + "%");
 		if (!was)	// for tests that drive the mouse: where each row is in the window
 			Log("aim panel: row %d %s %d%% at %.0f %.0f", i, rows[i].first.c_str(), rows[i].second,
-				(Trait(panel, kTileValue_x) + Trait(row, kTileValue_x) + Trait(row, kTileValue_width) / 2) / units,
+				(Trait(panel, kTileValue_x) + Trait(row, kTileValue_x) + Trait(row, kTileValue_width) / 2) / MenuScaleX(),
 				(Trait(panel, kTileValue_y) + Trait(row, kTileValue_y) + Trait(row, kTileValue_height) / 2) / units);
 	}
 }
@@ -578,7 +578,7 @@ static void FloatTick(Tile* root, bool show)
 		if (!shown) { if (!form) f.speaker = 0; continue; }
 		SetText(root, name, f.text);
 		float units = 960.0f / client.bottom;
-		float height = Trait(tile, kTileValue_height), x = at.x * units, y = at.y * units - height - 6;
+		float height = Trait(tile, kTileValue_height), x = at.x * MenuWidth(client) / client.right, y = at.y * units - height - 6;
 		// Two speakers side by side: a line that would lie over one already placed this frame goes above it
 		// (two Super Mutants' taunts printed over each other in Vault 87, 2026-11-24). Lines are centred and
 		// at most 380 wide.
@@ -635,7 +635,7 @@ static void QuestLogTick(bool shown)
 	SetNumber(log, kTileValue_height, height);
 	if (Tile* back = log->GetChild("back")) SetNumber(back, kTileValue_height, height);
 	// Under the map, its right edge on the map's. Units: the screen is 960 high (as the bar's).
-	float width = client.right * 960.0f / client.bottom;
+	float width = MenuWidth(client);
 	SetNumber(log, kTileValue_x, box[2] * width - Trait(log, kTileValue_width));
 	SetNumber(log, kTileValue_y, box[3] * 960 + 8);
 }
@@ -685,7 +685,7 @@ void HudTick(const std::string& status)
 		RECT client;
 		if (showHint && GetGameClientRect(client) && client.bottom > 0)
 		{
-			float width = client.right * 960.0f / client.bottom;
+			float width = MenuWidth(client);
 			SetNumber(hint, kTileValue_x, width - Trait(hint, kTileValue_width) - 18.0f);
 			SetNumber(hint, kTileValue_y, 16.0f);
 		}
@@ -697,7 +697,7 @@ void HudTick(const std::string& status)
 	RECT client;
 	if (GetGameClientRect(client) && client.bottom > 0)
 	{
-		float width = client.right * 960.0f / client.bottom;
+		float width = MenuWidth(client);
 		SetNumber(bar, kTileValue_x, (width - Trait(bar, kTileValue_width)) / 2);
 		SetNumber(bar, kTileValue_y, 960 - Trait(bar, kTileValue_height) - 14);
 		if (Tile* aim = Aim())
