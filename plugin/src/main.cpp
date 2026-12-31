@@ -37,8 +37,28 @@ static_assert(sizeof(ClassicCamera) == 24, "Classic camera message v1");
 static NVSEMessagingInterface* g_messages;
 static PluginHandle g_handle;
 static bool g_reloaded;
+static bool g_npcTest = false;
+static bool g_npcTogglePending = false;
+static bool g_showNav = false, g_navTogglePending = false;
+static UInt32 g_testActor = 0;
+static UInt32 g_spawnedActor = 0; // independent of selection
+static constexpr UInt32 kTestBase = 0x00108C48; // FalloutNV.esm TestMaleNVPGSimple
+// Copy only IDs and coordinates out of the camera hook.
+struct NpcOrder { UInt32 actor, cell; NavPoint point; };
+static NpcOrder g_order = {};
+static void RunNpcOrder();
 static void OnNVSE(NVSEMessagingInterface::Message* InMessage)
 {
+	if (InMessage->type == NVSEMessagingInterface::kMessage_PreLoadGame ||
+		InMessage->type == NVSEMessagingInterface::kMessage_NewGame)
+	{
+		g_npcTest = g_npcTogglePending = false;
+		g_showNav = g_navTogglePending = false;
+		g_testActor = g_spawnedActor = 0;
+		g_order = {};
+	}
+	if (InMessage->type == NVSEMessagingInterface::kMessage_MainGameLoop && g_order.actor)
+		RunNpcOrder();
 	if (InMessage->type == NVSEMessagingInterface::kMessage_PostLoad)
 		g_reloaded = GetModuleHandleA("NewVegasReloaded.dll") != nullptr;
 }
@@ -767,6 +787,169 @@ void ClassicTravel(PlayerCharacter* player, TESObjectREFR* marker, bool teleport
 }
 #endif
 
+#ifdef GAME_NV
+static void NpcStatus(const char* message)
+{
+	HudLog(message);
+	if (FILE* file = fopen((g_gameDir + "ClassicCamera.log").c_str(), "a"))
+	{
+		fprintf(file, "NPC test active=%d selected=%08X spawned=%08X %s\n",
+			g_npcTest, g_testActor, g_spawnedActor, message);
+		fclose(file);
+	}
+}
+
+static const char* SpawnTestActor(PlayerCharacter* player)
+{
+	auto base = LookupFormByID(kTestBase);
+	if (!base || base->typeID != kFormType_TESNPC) return "NPC base 00108C48 missing. Home exits.";
+	// PlaceAtMe uses the player's exact position for the first actor. Find
+	// ground to either side in camera space before creating the reference.
+	float at[3];
+	const float down[3] = { 0, 0, -1 };
+	bool found = false;
+	for (float angle : { 0.f, 180.f, 90.f, -90.f })
+	{
+		float yaw = (g_isoYaw + angle) * 3.14159265f / 180;
+		float from[3] = { player->posX + 128 * cosf(yaw), player->posY - 128 * sinf(yaw), player->posZ + 80 };
+		if (PickSurface(player->parentCell, from, down, from[2], at) && fabsf(at[2] - player->posZ) < 64)
+		{
+			found = true;
+			break;
+		}
+	}
+	if (!found) return "No nearby ground. Select an NPC or exit with Home.";
+	using PlaceAtMe = TESObjectREFR* (__cdecl*)(TESObjectREFR*, TESForm*, int, int, int, float);
+	auto actor = ((PlaceAtMe)0x005C4B30)(player, base, 1, 0, 0, 1.f);
+	if (!actor || actor == player || actor->typeID != kFormType_Character || actor->baseForm != base || !actor->refID)
+		return "PlaceAtMe failed. Select an NPC or exit with Home.";
+	((void (__thiscall*)(TESForm*))0x00484490)(actor); // TESForm::SetTemporary
+	g_spawnedActor = g_testActor = actor->refID;
+	at[2] += 4;
+	for (int i = 0; i < 3; ++i)
+	{
+		char line[64];
+		sprintf_s(line, "SetPos %c %.2f", "xyz"[i], at[i]);
+		RunConsoleLine(line, actor);
+	}
+	return "Test NPC selected. Click ground to move. Home exits.";
+}
+
+// Resolve temporary references from live game lists too. A visible actor
+// selected by ExploreHover may not have an entry in the global form table.
+static TESObjectREFR* TestActor(UInt32 id)
+{
+	if (!id) return nullptr;
+	auto form = LookupFormByID(id);
+	if (form && form->typeID == kFormType_Character) return (TESObjectREFR*)form;
+	for (auto cell : ExploreCells())
+		for (auto it = cell->objectList.Begin(); !it.End(); ++it)
+			if (auto ref = it.Get(); ref && ref->refID == id && ref->typeID == kFormType_Character)
+				return ref;
+	for (auto ref : NearbyActors())
+		if (ref->refID == id && ref->typeID == kFormType_Character) return ref;
+	return nullptr;
+}
+
+static void RemoveTestActor()
+{
+	if (!g_spawnedActor) return;
+	auto actor = TestActor(g_spawnedActor);
+	g_spawnedActor = 0;
+	if (!actor || actor->typeID != kFormType_Character || !actor->IsTemporary() ||
+		!actor->baseForm || actor->baseForm->refID != kTestBase) return;
+	RunConsoleLine("Disable", actor);
+	RunConsoleLine("MarkForDelete", actor);
+}
+
+static void NpcClick(PlayerCharacter* player, TESObjectREFR* hover, const float* ground)
+{
+	if (hover && hover != player && hover->typeID == kFormType_Character && !Condition("GetDead", hover))
+	{
+		g_order = {};
+		g_testActor = hover->refID;
+		NpcStatus((std::string("Selected ") + RefName(hover) + ". Click ground to move.").c_str());
+		return;
+	}
+	if (!g_testActor) { NpcStatus("Click a nearby living NPC first."); return; }
+	if (!ground) { NpcStatus("Click visible ground."); return; }
+	g_order = { g_testActor, player->parentCell->refID, { ground[0], ground[1], ground[2] } };
+}
+
+static void RunNpcOrder()
+{
+	const auto order = g_order;
+	g_order = {};
+	auto player = PlayerCharacter::GetSingleton();
+	if (!g_npcTest || !g_iso || order.actor != g_testActor || !player || !player->parentCell ||
+		player->parentCell->refID != order.cell || MenuMode() || OnTravelMap(player) || CombatWalkBudget() >= 0) return;
+	auto actor = TestActor(g_testActor);
+	if (!actor || actor == player || !SceneNode(actor))
+	{
+		NpcStatus(g_testActor ? "Selected NPC not loaded. Retry or select another." : "Click a nearby living NPC first.");
+		return;
+	}
+	if (!actor->parentCell)
+	{
+		bool local = false;
+		for (auto cell : ExploreCells())
+			for (auto it = cell->objectList.Begin(); !it.End(); ++it)
+				if (it.Get() == actor) local = true;
+		if (!local) { NpcStatus("NPC has no loaded cell yet."); return; }
+	}
+	else if (actor->parentCell != player->parentCell && (!player->parentCell->worldSpace ||
+		actor->parentCell->worldSpace != player->parentCell->worldSpace))
+	{
+		NpcStatus("Selected NPC is in another area.");
+		return;
+	}
+	if (Condition("GetDead", actor))
+	{
+		NpcStatus("Selected NPC is dead.");
+		g_testActor = 0;
+		return;
+	}
+	bool startOnMesh = false, goalOnMesh = false;
+	const auto& goal = order.point;
+	for (const auto& mesh : LoadedNavMeshes())
+	{
+		startOnMesh |= NavFindTriangle(mesh, actor->posX, actor->posY, actor->posZ, false) >= 0;
+		goalOnMesh |= NavFindTriangle(mesh, goal.x, goal.y, goal.z, false) >= 0;
+		if (startOnMesh && goalOnMesh) break;
+	}
+	if (!startOnMesh) { NpcStatus("No navmesh under NPC. Order blocked."); return; }
+	if (!goalOnMesh) { NpcStatus("Choose a destination on the navmesh."); return; }
+
+	// FNV 1.4.0.525, same point overload as JohnnyGuitar's PathToPoint.
+	// Let ActorMover own the path request and its lifetime.
+	auto process = *(UInt8**)((UInt8*)actor + 0x68);
+	UInt32 life = *(UInt32*)((UInt8*)actor + 0x108);
+	if (!process || process[0x28] != 0 || life == 3 || life == 5 || !*(void**)((UInt8*)actor + 0x190))
+	{
+		NpcStatus("NPC movement unavailable.");
+		return;
+	}
+	using CellForPoint = TESObjectCELL* (__thiscall*)(void*, NavPoint);
+	auto tes = *(void**)0x011DEA10;
+	auto cell = tes ? ((CellForPoint)0x004519D0)(tes, goal) : nullptr;
+	if (!cell || cell->cellState != TESObjectCELL::kCellLoadState_Attached ||
+		(cell != player->parentCell && (!cell->worldSpace || cell->worldSpace != player->parentCell->worldSpace)))
+	{
+		NpcStatus("Destination cell unavailable.");
+		return;
+	}
+	if (FILE* file = fopen((g_gameDir + "ClassicCamera.log").c_str(), "a"))
+	{
+		fprintf(file, "NPC path %08X from %.1f %.1f %.1f to %.1f %.1f %.1f cell %08X\n",
+			order.actor, actor->posX, actor->posY, actor->posZ, goal.x, goal.y, goal.z, cell->refID);
+		fclose(file);
+	}
+	using SetGoal = bool (__thiscall*)(TESObjectREFR*, const NavPoint*, TESObjectCELL*, TESWorldSpace*, float, void*);
+	bool accepted = ((SetGoal)0x008B3690)(actor, &goal, cell, cell->worldSpace, 24.f, nullptr);
+	NpcStatus(accepted ? "NPC path request accepted." : "NPC path request declined.");
+}
+#endif
+
 static void MouseWalk(PlayerCharacter* player, const float* camPos, const float* dir, const float* right, const float* up)
 {
 	g_wantForward = false;
@@ -788,6 +971,10 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 	// outside the player's turn.
 	const bool town = InTravelTown(player);
 	if (town) ClearGoal();
+#ifdef GAME_NV
+	if (g_npcTest) ClearGoal();
+	else
+#endif
 	if (!town && budget != 0 && GetForegroundWindow() == g_hwnd)
 	{
 		auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) ? 1.0f : 0.0f; };
@@ -855,6 +1042,17 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 		if (HudMouse((float)cursor.x, (float)cursor.y, (float)client.bottom, pressed)
 			|| (!town && MinimapContains((float)cursor.x, (float)cursor.y, (float)client.right, (float)client.bottom))) down = pressed = false;
 #ifdef GAME_NV
+		if (g_npcTest)
+		{
+			holdWalk = false;
+			if (pressed && budget < 0 && !map)
+			{
+				auto hover = ExploreHover(origin, dir, cutZ, onSurface ? hit : nullptr);
+				if (onSurface) aim();
+				NpcClick(player, hover, onSurface ? ground : nullptr);
+			}
+			return;
+		}
 		if (pressed && map && budget < 0 && PickTravelDestination(player, origin[0], origin[1]))
 			down = pressed = holdWalk = false;
 		if (town) { holdWalk = false; return; }
@@ -2251,6 +2449,58 @@ static HRESULT __stdcall StretchRectHook(IDirect3DDevice9* d, IDirect3DSurface9*
 // player was fighting: a fight takes in actors 4000 off (user, 2026-12-17). The arrows keep above the
 // bottom bar (Fallout 1-style or the game's own), on the line from the screen's middle to the enemy.
 // The minimap (minimap.cpp) goes under them, cut to its square.
+#ifdef GAME_NV
+// Use the same orthographic projection as WorldToScreen, in back-buffer pixels.
+// These are the live cell meshes, including disconnected islands.
+static void DrawNavMesh(IDirect3DDevice9* d, float w, float h)
+{
+	const float rad = 3.14159265f / 180;
+	float sy = sinf(g_isoYaw * rad), cy = cosf(g_isoYaw * rad);
+	float sp = sinf(g_isoPitch * rad), cp = cosf(g_isoPitch * rad);
+	float scale = w / g_isoOrthoWidth;
+	static std::vector<RingVertex> fill, lines, points;
+	fill.clear();
+	lines.clear();
+	for (const auto& mesh : LoadedNavMeshes())
+	{
+		points.resize(mesh.numVerts);
+		for (unsigned i = 0; i < mesh.numVerts; ++i)
+		{
+			auto v = mesh.verts + 3 * i;
+			float x = v[0] - g_isoCamPos[0], y = v[1] - g_isoCamPos[1], z = v[2] - g_isoCamPos[2];
+			points[i] = { w/2 + (x*cy - y*sy)*scale, h/2 - ((x*sy + y*cy)*sp + z*cp)*scale, 0, 1, 0 };
+		}
+		for (unsigned i = 0; i < mesh.numTris; ++i)
+		{
+			const auto& t = mesh.tris[i];
+			if (!nav_detail::Valid(mesh, t)) continue;
+			auto a = points[t.v[0]], b = points[t.v[1]], c = points[t.v[2]];
+			if ((a.x < 0 && b.x < 0 && c.x < 0) || (a.x > w && b.x > w && c.x > w) ||
+				(a.y < 0 && b.y < 0 && c.y < 0) || (a.y > h && b.y > h && c.y > h)) continue;
+			for (int e = 0; e < 3; ++e)
+			{
+				auto start = points[t.v[e]], end = points[t.v[(e+1)%3]];
+				start.colour = (t.flags & 0x200) ? 0x503678ff : 0x3000dfff;
+				fill.push_back(start);
+				bool link = (t.flags & (1u << e)) != 0;
+				if (!link && t.edge[e] >= 0 && (unsigned)t.edge[e] < i) continue;
+				start.colour = end.colour = link ? 0xffa2ff32 : t.edge[e] < 0 ? 0xffff642e : 0xdd39edff;
+				lines.push_back(start);
+				lines.push_back(end);
+			}
+		}
+	}
+	if (fill.empty() || FAILED(d->BeginScene())) return;
+	auto draw = [&](D3DPRIMITIVETYPE type, const std::vector<RingVertex>& vertices, unsigned stride) {
+		for (size_t first = 0; first < vertices.size(); first += 30000)
+			g_origDrawUP(d, type, (UINT)((std::min)(vertices.size()-first, (size_t)30000)/stride), &vertices[first], sizeof(RingVertex));
+	};
+	draw(D3DPT_TRIANGLELIST, fill, 3);
+	draw(D3DPT_LINELIST, lines, 2);
+	d->EndScene();
+}
+#endif
+
 static void DrawFoeArrows(IDirect3DDevice9* d)
 {
 	POINT at[32];
@@ -2267,7 +2517,12 @@ static void DrawFoeArrows(IDirect3DDevice9* d)
 	static std::vector<RingVertex> map;
 	map.clear();
 	bool mapShown = !InTravelTown(PlayerCharacter::GetSingleton()) && MinimapBuild((float)desc.Width, (float)desc.Height, OnTravelMap(PlayerCharacter::GetSingleton()) ? 0.f : g_isoYaw, map, &clip);
-	if (!n && !mapShown) return;
+	bool navShown = false;
+#ifdef GAME_NV
+	auto player = PlayerCharacter::GetSingleton();
+	navShown = g_showNav && g_isoOrthoWidth > 0 && player && player->parentCell && !OnTravelMap(player);
+#endif
+	if (!n && !mapShown && !navShown) return;
 	IDirect3DStateBlock9* saved = nullptr;
 	if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved) return;
 	float w = (float)desc.Width, h = (float)desc.Height, sx = w / client.right, sy = h / client.bottom;
@@ -2292,6 +2547,9 @@ static void DrawFoeArrows(IDirect3DDevice9* d)
 	d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
 	d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
 	d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+#ifdef GAME_NV
+	if (navShown) DrawNavMesh(d, w, h);
+#endif
 	if (mapShown && SUCCEEDED(d->BeginScene()))
 	{
 		d->SetScissorRect(&clip);
@@ -3583,12 +3841,63 @@ static void ModeTick()
 #ifdef GAME_NV
 	static bool forwardBlocked = false;
 	bool town = townView && g_iso;
-	if (town != forwardBlocked)
+	// Keep short Home presses between timer ticks. Ignore keyboard repeat.
+	static TESObjectCELL* reportedCell = nullptr;
+	if (g_navTogglePending && focused && inGame && !MenuMode())
 	{
-		RunConsoleLine(town ? "DisableControl 0" PLAYER_ONLY : "EnableControl 0");
-		forwardBlocked = town;
+		g_showNav = !g_showNav;
+		if (!g_showNav) NpcStatus("Navmesh overlay off.");
+		else if (!g_iso || OnTravelMap(player)) NpcStatus("Navmesh enabled for isometric sections.");
+		reportedCell = nullptr;
 	}
-	if (town) { ClearGoal(); g_wantForward = false; }
+	if (!g_showNav || !inGame || !g_iso || OnTravelMap(player)) reportedCell = nullptr;
+	else if (reportedCell != player->parentCell && !MenuMode())
+	{
+		reportedCell = player->parentCell;
+		auto meshes = LoadedNavMeshes();
+		unsigned count = 0;
+		for (const auto& mesh : meshes) count += mesh.numTris;
+		char status[100];
+		sprintf_s(status, "Navmesh on. %u triangles nearby. End hides.", count);
+		NpcStatus(count ? status : "Navmesh on. No nearby triangles loaded.");
+	}
+	g_navTogglePending = false;
+	bool toggleTest = g_npcTogglePending && focused;
+	g_npcTogglePending = false;
+	if (toggleTest || g_npcTest)
+	{
+		const char* blocked = !inGame || !g_iso ? "NPC test requires isometric gameplay." :
+			OnTravelMap(player) ? "Enter a section before starting the NPC test." :
+			CombatWalkBudget() >= 0 ? "NPC test unavailable during combat." : nullptr;
+		if (toggleTest && !g_npcTest && (blocked || MenuMode()))
+			NpcStatus(blocked ? blocked : "Close menus before starting the NPC test.");
+		else if (toggleTest || blocked)
+		{
+			g_order = {};
+			g_npcTest = !g_npcTest;
+			g_testActor = 0;
+			ClearGoal();
+			g_wantForward = false;
+			SetForward(false);
+			if (g_npcTest) NpcStatus(SpawnTestActor(player));
+			else if (inGame) NpcStatus(blocked ? blocked : "NPC test off.");
+		}
+	}
+	if (!g_npcTest && inGame && g_spawnedActor) RemoveTestActor();
+	static bool autoBlocked = false;
+	if (autoBlocked != g_npcTest)
+	{
+		RunConsoleLine(g_npcTest ? "DisableControl 11" PLAYER_ONLY : "EnableControl 11");
+		autoBlocked = g_npcTest;
+	}
+	if (g_npcTest) *((UInt8*)player + 0x652) = 0; // PlayerCharacter::autoMove
+	bool block = town || g_npcTest;
+	if (block != forwardBlocked)
+	{
+		RunConsoleLine(block ? "DisableControl 0" PLAYER_ONLY : "EnableControl 0");
+		forwardBlocked = block;
+	}
+	if (block) { ClearGoal(); g_wantForward = false; }
 	if (inGame) TravelSpeed(player, g_iso && !town && OnTravelMap(player));
 #endif
 	ShadowFade(g_iso);
@@ -4758,6 +5067,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 #ifdef GAME_NV
 	if (msg == WM_SIZE && wp != SIZE_MINIMIZED) ResizeRenderChild(hwnd);
 	if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wp)) ClearMouseInput();
+	if (msg == WM_KEYDOWN && !(lp & (1L << 30)))
+	{
+		if (wp == VK_HOME) g_npcTogglePending = true;
+		if (wp == VK_END) g_navTogglePending = true;
+	}
 	RecordButton(msg, wp);
 	if (g_keepActive)
 	{
