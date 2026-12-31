@@ -65,9 +65,10 @@ static void LoadProxy(void*)
 		g_proxy.ownedFlags = saved.ownedFlags;
 	}
 }
-// Copy only IDs and coordinates out of the camera hook.
-struct NpcOrder { UInt32 actor, cell; NavPoint point; };
-static NpcOrder g_order = {};
+#include "npc_orders.h"
+// Copy only IDs, coordinates and timing out of the camera hook.
+struct NpcOrder { UInt32 actor, cell; NavPoint point; DWORD queued; };
+static NpcOrder g_order = {}, g_lastOrder = {};
 static void RunNpcOrder();
 static void OnNVSE(NVSEMessagingInterface::Message* InMessage)
 {
@@ -79,7 +80,7 @@ static void OnNVSE(NVSEMessagingInterface::Message* InMessage)
 		g_proxyActive = g_failed = g_relocating = false;
 		g_showNav = g_navTogglePending = false;
 		g_proxy = {};
-		g_order = {};
+		g_order = g_lastOrder = {};
 	}
 	if (InMessage->type == NVSEMessagingInterface::kMessage_PostLoadGame)
 	{
@@ -89,7 +90,8 @@ static void OnNVSE(NVSEMessagingInterface::Message* InMessage)
 	if (InMessage->type == NVSEMessagingInterface::kMessage_MainGameLoop && !g_loading)
 	{
 		UpdateProxy();
-		if (g_order.actor) RunNpcOrder();
+		if (!g_proxyActive) g_order = g_lastOrder = {};
+		else if (g_order.actor) RunNpcOrder();
 	}
 	if (InMessage->type == NVSEMessagingInterface::kMessage_PostLoad)
 		g_reloaded = GetModuleHandleA("NewVegasReloaded.dll") != nullptr;
@@ -904,6 +906,39 @@ static Actor* SpawnProxy(PlayerCharacter* player)
 	return actor;
 }
 
+// BuildAvoidanceList tests the player separately, even for a ghost. The
+// hidden player tracks this one NPC's feet, so it is never an obstacle for it.
+static bool __cdecl ProxyDetection(Actor* actor, void* handler, Actor* other,
+	const void* location, const void* velocity, float distance, float cone, float* detection, bool checkOnly)
+{
+	if (g_proxyActive && actor && actor->refID == g_proxy.actor && other == PlayerCharacter::GetSingleton())
+	{
+		*detection = 0.f;
+		return false;
+	}
+	return ((decltype(&ProxyDetection))0x009E6900)(actor, handler, other, location, velocity, distance, cone, detection, checkOnly);
+}
+
+static void InstallProxyAvoidance()
+{
+	// 1.4.0.525 DetailedActorPathHandler::BuildAvoidanceList. Only patch
+	// intact calls to CheckDetection. Leave incompatible builds untouched.
+	UInt32 sites[2] = {}, count = 0;
+	for (UInt32 ip = 0x009E5690; ip + 5 <= 0x009E5AB0; ++ip)
+		if (*(UInt8*)ip == 0xE8 && ip + 5 + *(SInt32*)(ip + 1) == 0x009E6900)
+		{
+			if (count < 2) sites[count] = ip;
+			++count;
+		}
+	if (count == 2)
+		for (auto site : sites) WriteRelCall(site, (UInt32)ProxyDetection);
+	if (FILE* file = fopen((g_gameDir + "ClassicCamera.log").c_str(), "a"))
+	{
+		fprintf(file, "Proxy avoidance %s (%u calls)\n", count == 2 ? "installed" : "skipped", count);
+		fclose(file);
+	}
+}
+
 static void GhostPlayer(PlayerCharacter* player, bool hide)
 {
 	using Flag = void (__thiscall*)(PlayerCharacter*, bool);
@@ -988,7 +1023,9 @@ static void UpdateProxy()
 static void NpcClick(PlayerCharacter* player, const float* ground)
 {
 	if (!ground) { NpcStatus("Click visible ground."); return; }
-	g_order = { g_proxy.actor, player->parentCell->refID, { ground[0], ground[1], ground[2] } };
+	// A burst replaces the destination without extending the pending-path timeout.
+	const DWORD queued = g_order.actor ? g_order.queued : GetTickCount();
+	g_order = { g_proxy.actor, player->parentCell->refID, { ground[0], ground[1], ground[2] }, queued };
 }
 
 static void RunNpcOrder()
@@ -1023,6 +1060,18 @@ static void RunNpcOrder()
 		NpcStatus("Player NPC is dead.");
 		return;
 	}
+	// ActorMover::BackGroundBuildPath clears the current route and swaps
+	// message queues when interrupted. Wait before doing expensive mesh checks.
+	auto mover = *(UInt8**)((UInt8*)actor + 0x190);
+	if (!mover) { NpcStatus("NPC movement unavailable."); return; }
+	const DWORD now = GetTickCount();
+	const bool pending = mover[0x74] != 0; // ActorMover::bWaitingForPath, 1.4.0.525
+	const bool following = *(void**)(mover + 0x20) && !mover[0x70];
+	const bool sameActor = g_lastOrder.actor == order.actor && g_lastOrder.cell == order.cell;
+	const auto action = NpcDispatch(pending, following, now - order.queued,
+		sameActor ? now - g_lastOrder.queued : ~0u, order.point, g_lastOrder.point);
+	if (action == NpcAction::Wait) { g_order = order; return; }
+	if (action == NpcAction::Duplicate) return;
 	bool startOnMesh = false, goalOnMesh = false;
 	const auto& goal = order.point;
 	for (const auto& mesh : LoadedNavMeshes())
@@ -1038,7 +1087,7 @@ static void RunNpcOrder()
 	// Let ActorMover own the path request and its lifetime.
 	auto process = *(UInt8**)((UInt8*)actor + 0x68);
 	UInt32 life = *(UInt32*)((UInt8*)actor + 0x108);
-	if (!process || process[0x28] != 0 || life == 3 || life == 5 || !*(void**)((UInt8*)actor + 0x190))
+	if (!process || process[0x28] != 0 || life == 3 || life == 5)
 	{
 		NpcStatus("NPC movement unavailable.");
 		return;
@@ -1060,6 +1109,7 @@ static void RunNpcOrder()
 	}
 	using SetGoal = bool (__thiscall*)(TESObjectREFR*, const NavPoint*, TESObjectCELL*, TESWorldSpace*, float, void*);
 	bool accepted = ((SetGoal)0x008B3690)(actor, &goal, cell, cell->worldSpace, 24.f, nullptr);
+	if (accepted) { g_lastOrder = order; g_lastOrder.queued = now; }
 	NpcStatus(accepted ? "NPC path request accepted." : "NPC path request declined.");
 }
 #endif
@@ -5390,6 +5440,7 @@ __declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 		{
 			// Private co-save key for this installation. No script commands.
 			se->SetOpcodeBase(0x30EF);
+			InstallProxyAvoidance();
 			g_save->SetSaveCallback(g_handle, SaveProxy);
 			g_save->SetLoadCallback(g_handle, LoadProxy);
 		}

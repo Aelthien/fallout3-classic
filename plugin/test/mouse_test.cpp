@@ -2,11 +2,21 @@
 #include "../src/mouse_state.h"
 #include <cstdio>
 #include "../src/travel_view.h"
+#include "../src/npc_orders.h"
 
 #define CHECK(x) do { if (!(x)) { printf("mouse_test failed at %d: %s\\n", __LINE__, #x); return 1; } } while (0)
 
 int mouse_test()
 {
+	const NavPoint a = {0,0,0}, b = {200,0,0};
+	CHECK(NpcDispatch(false,false,0,0,a,b) == NpcAction::Send);
+	CHECK(NpcDispatch(true,false,20,300,a,b) == NpcAction::Wait);
+	CHECK(NpcDispatch(true,false,500,600,a,b) == NpcAction::Send);
+	CHECK(NpcDispatch(false,true,0,100,a,b) == NpcAction::Wait);
+	CHECK(NpcDispatch(false,true,60,160,a,b) == NpcAction::Send);
+	CHECK(NpcDispatch(false,true,0,250,{12,0,0},a) == NpcAction::Duplicate);
+	CHECK(NpcDispatch(false,true,0,250,{0,0,80},a) == NpcAction::Send);
+	CHECK(NpcDispatch(false,false,0,50,a,a) == NpcAction::Send);
 	TravelStop stop;
 	CHECK(!stop.ready(true, 10, 20, 100));
 	CHECK(!stop.ready(true, 10, 20, 299));
