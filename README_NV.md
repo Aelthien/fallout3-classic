@@ -79,7 +79,7 @@ not running") a few seconds after a save loads. Check, in this order:
 2. `Data\NVSE\Plugins\isometric_nv.dll` is really in the game folder.
 3. Open `nvse.log` in the game folder. It should have a line ending
    `isometric_nv.dll (isometric; version 1; infoVersion 1) loaded correctly`.
-4. If it loaded, the game folder has an `isometric.log`. Please post it (and `nvse.log`) with your report.
+4. Please include `nvse.log` with your report. Only Debug builds produce `isometric.log`.
 
 ## How it differs from Fallout 3
 
@@ -103,6 +103,8 @@ on; Tab or INV / CHA / MAP open the Pip-Boy.
 
 ## Settings
 
+See [Camera stabilization](CAMERA.md) for how Classic reduces camera bob and flicker.
+
 `Data\NVSE\Plugins\isometric.ini`, the same file as Fallout 3's: each line is explained in it, and a
 change saved while the game runs takes effect within a second. The keys are DirectInput scan codes
 (F8 is 66). `ClassicMusic` has not been tried in New Vegas.
@@ -123,3 +125,16 @@ out of `plugins.txt`.
 
 Fallout is a trademark of its owner. This mod is not affiliated with or endorsed by them, contains
 no game executable, and needs your own copy of the game.
+
+## Travel maps
+
+Classic recognizes the worldspace editor ID ClassicOverworld and town IDs
+starting with ClassicTown_. Use ClassicSection_ for playable areas with
+a 1000-unit camera width. Existing travel maps keep their original IDs.
+The plugin detects these worlds without requiring a specific master or bridge
+configuration. The overhead renderer still supplies the scene and marker graphics.
+
+The travel panel uses named map markers in the persistent cell. Set
+EnterRadius under [Travel] in isometric.ini to change the entry prompt
+distance (default 384). Move any custom value from the previous section.
+Rebuild the New Vegas menus and install them alongside the updated DLL.

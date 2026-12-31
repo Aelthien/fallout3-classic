@@ -59,7 +59,8 @@ New Vegas's addresses, with its settings in `Data\NVSE\Plugins\isometric.ini`.
 FOSE loads it into Fallout3.exe (version 1.7.0.3). It changes the running game in memory only:
 call and jump patches at fixed addresses of that exe (camera, input, HUD, menus, combat), written
 with `VirtualProtect`, and console commands run through FOSE. It reads its settings from
-`Data\FOSE\Plugins\isometric.ini` and writes its log to `isometric.log` in the game folder. With the
+`Data\FOSE\Plugins\isometric.ini` and only writes isometric.log in Debug builds. Only Debug includes the
+autoexec and live command files, memory watches, hang watchdog and crash tracing. With the
 optional `ClassicMusic` setting it copies another mod's music files (if the player put them in
 `Data\FOSE\Plugins\isometric_skins`) into `Data`, moving the game's own aside, and puts them back
 when the setting is turned off; it only ever removes the copies it listed in its own record files

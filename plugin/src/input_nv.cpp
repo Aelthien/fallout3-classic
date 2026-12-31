@@ -124,7 +124,7 @@ HRESULT WINAPI ReadState(Mouse* InMouse, DWORD InSize, void* OutData)
 		&& SUCCEEDED(InMouse->Acquire()))
 		result = hooks->state(InMouse, InSize, OutData);
 	if (FAILED(result) || !OutData || (InSize != sizeof(DIMOUSESTATE) && InSize != sizeof(DIMOUSESTATE2))) return result;
-	mouseState.Poll(OutData, InSize, freePointer, AcceptMouse());
+	mouseState.Poll(OutData, InSize, freePointer, AcceptMouse(), g_iso && !MenuMode());
 	return result;
 }
 }
@@ -201,7 +201,8 @@ void UpdateMouseDevice()
 		hooks->ownBuffer = SUCCEEDED(mouse->SetProperty(DIPROP_BUFFERSIZE, &buffer.diph));
 	}
 	*(MouseHooks**)mouse = hooks;
-	Log("input: nonexclusive mouse, buffered %d, acquire %08lX", hooks->ownBuffer, mouse->Acquire());
+	result = mouse->Acquire();
+	Log("input: nonexclusive mouse, buffered %d, acquire %08lX", hooks->ownBuffer, result);
 }
 
 void RecordButton(UINT InMessage, WPARAM InParam)

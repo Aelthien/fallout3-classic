@@ -147,7 +147,9 @@ static void SetFade(UInt32 refID, float fade)
 
 // Every frame: moves each object's fade towards ghost or solid, about a fifth of a second either way.
 bool OccludersGhosting() { return !g_hidden.empty(); }
+#ifdef CLASSIC_DIAGNOSTICS
 bool g_occludersDebug = false;
+#endif
 
 void OccludersFrame()
 {
@@ -227,7 +229,9 @@ void OccludersUpdate(TESObjectREFR* player, const float toCamera[3], bool enable
 				UInt8 type = h.ref && h.ref->baseForm ? h.ref->baseForm->typeID : 0;
 				UInt8* node = h.ref ? SceneNode(h.ref) : nullptr;
 				float* bound = node ? *(float**)(node + 0x20) : nullptr;
+#ifdef CLASSIC_DIAGNOSTICS
 				if (g_occludersDebug) Log("  fadedbg: at %.0f ref %08X type %02X radius %.0f", h.distance, h.ref ? h.ref->refID : 0, type, bound ? bound[3] : 0.0f);
+#endif
 				if (!Lasting(h.ref) || h.ref == player || type == kForm_NPC || type == kForm_Creature || PickRadius(type) == 65 || EffectMesh(h.ref)) continue;
 				if (!bound || bound[3] < 30) continue;
 				auto found = g_hidden.insert({ h.ref->refID, Occluder{ now, 1.0f } });
@@ -272,8 +276,10 @@ void OccludersUpdate(TESObjectREFR* player, const float toCamera[3], bool enable
 		int inTheWay = 0;
 		for (auto& entry : g_hidden) inTheWay += entry.second.lastInTheWay == now;
 		g_layers = (std::max)(picked, inTheWay);
+#ifdef CLASSIC_DIAGNOSTICS
 		if (g_occludersDebug) Log("  fadedbg: indoors %d, reach %.0f, %d in the way", indoors, reach, inTheWay);
 		g_occludersDebug = false;
+#endif
 	}
 	if (!enable)
 	{

@@ -21,7 +21,7 @@ struct MouseState
 		return InButton < 8 && holdUntil[InButton] && (LONG)(holdUntil[InButton] - InTime) > 0;
 	}
 
-	void Poll(void* InOutData, DWORD InSize, bool InFree, bool InInside)
+	void Poll(void* InOutData, DWORD InSize, bool InFree, bool InInside, bool InClassicGameplay = false)
 	{
 		if (InSize != sizeof(DIMOUSESTATE) && InSize != sizeof(DIMOUSESTATE2)) return;
 		DIMOUSESTATE* state = (DIMOUSESTATE*)InOutData;
@@ -32,7 +32,9 @@ struct MouseState
 		{
 			// A click wholly between polls needs one down sample, then a real release.
 			if (!InInside) buttons[i] = 0;
-			else if (pending[i] && !previous[i]) buttons[i] |= 0x80;
+			// xNVSE already filtered Attack and Aim and applied intentional TapControl presses.
+			// Keep its sample for gameplay. Classic reads short clicks separately through Held().
+			else if (pending[i] && !previous[i] && !(InClassicGameplay && i < 2)) buttons[i] |= 0x80;
 			previous[i] = (buttons[i] & 0x80) != 0;
 			pending[i] = false;
 		}

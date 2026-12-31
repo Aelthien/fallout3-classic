@@ -21,11 +21,14 @@
 #include <d3d9.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")	// timeBeginPeriod: the frame cap's Sleep(1) is 1 ms, not 15
+#ifdef CLASSIC_DIAGNOSTICS
 #include "watch.h"
+#endif
 #include "iso.h"
 #include "screen.h"
 #include "nav.h"
 #include "zoom.h"
+#include "travel_world.h"
 
 static const bool* g_reloadedPass = nullptr;
 #ifdef GAME_NV
@@ -45,11 +48,14 @@ static const UInt32 kPluginVersion = 1;
 static const UINT_PTR kTimerId = 0x150;
 
 std::string g_gameDir;	// the game folder, ending in a backslash
+#ifdef CLASSIC_DIAGNOSTICS
 static FILE* g_log = nullptr;
+#endif
 static WNDPROC g_oldWndProc = nullptr;
 static bool g_keepActive = false;
 static DWORD g_lastWindowWheel;
 
+#ifdef CLASSIC_DIAGNOSTICS
 void Log(const char* fmt, ...)
 {
 	if (!g_log) return;
@@ -61,6 +67,7 @@ void Log(const char* fmt, ...)
 	fputc('\n', g_log);
 	fflush(g_log);
 }
+#endif
 
 // ---- engine calls FOSE 1.3b2 does not provide (exe 1.7.0.3, Anniversary-patched) ----
 // Each address was read from the exe on 2026-11-17; the comment says where.
@@ -146,6 +153,7 @@ static UInt8* WorldCamera()
 	return sceneGraph ? *(UInt8**)(sceneGraph + 0xAC) : nullptr;
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 static void LogTransform(const char* what, const UInt8* object, UInt32 offset)
 {
 	const float* t = (const float*)(object + offset);
@@ -153,6 +161,7 @@ static void LogTransform(const char* what, const UInt8* object, UInt32 offset)
 		what, *(const char**)(object + 8) ? *(const char**)(object + 8) : "",
 		t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12]);
 }
+#endif
 
 // ---- isometric camera (spike S1) ----------------------------------------------
 // The engine's camera update (0x0077D670) writes the camera node's local position and
@@ -162,6 +171,7 @@ bool g_iso = false;
 static float g_isoYaw = 45, g_isoPitch = 30, g_isoDistance = 1500;	// degrees, degrees, game units
 static const float kTargetHeight = 90;	// aim at the player's chest, not the feet
 
+static bool g_sectionView = false;
 static float g_isoBaseWidth = 0;	// base game units across the screen for the current cell
 static float g_zoomFactor = 1.0f, g_zoomTarget = 1.0f;	// slight smooth zoom multiplier
 static float g_isoOrthoWidth = 0;	// game units across the screen; 0 = keep the engine's perspective
@@ -272,7 +282,9 @@ static bool PlayerNavMesh(PlayerCharacter* player, NavMeshView* out, bool* offMa
 	// The others too, whether or not a link leads to them: Anchorage's cliffs start on a 12-triangle
 	// island with no edge leading out (2026-11-25). Edges lying on each other are joined below
 	// (NavStitch); a mesh that meets none stays apart, as before.
-	UInt32 vertsIn = 0, trisIn = 0;
+	// Count queued meshes too. Dense exterior grids can otherwise overflow signed edge indices.
+	ReadMesh(meshes.front(), &view);
+	UInt32 vertsIn = view.numVerts, trisIn = view.numTris;
 	for (UInt8* m : candidates)
 	{
 		NavMeshView v;
@@ -313,8 +325,12 @@ static bool PlayerNavMesh(PlayerCharacter* player, NavMeshView* out, bool* offMa
 					links.push_back({ g_navTris.size(), e, other, linkData[k * 3 + 2] & 0xFFFF });
 					NavMeshView next;
 					if (std::find(meshes.begin(), meshes.end(), other) == meshes.end() && meshes.size() < 64 && ReadMesh(other, &next)
-						&& g_navVerts.size() / 3 + next.numVerts + 20000 < 65535 && g_navTris.size() + next.numTris + 10000 < 32767)
+						&& vertsIn + next.numVerts < 65535 && trisIn + next.numTris < 32767)
+					{
+						vertsIn += next.numVerts;
+						trisIn += next.numTris;
 						meshes.push_back(other);
+					}
 				}
 				else if (tri.edge[e] >= 0) tri.edge[e] = (short)(tri.edge[e] + triBase[m]);
 			}
@@ -681,7 +697,76 @@ static void FollowGoal(PlayerCharacter* player)
 extern float g_isoCutHeight;
 static bool g_fadeIndoors = true;	// ini [Camera] FadeIndoors
 
+#ifdef CLASSIC_DIAGNOSTICS
 static float g_cursorRay[6];	// the pointer's ray: origin, direction (debug "!drawn here")
+#endif
+// Set alongside the projection during cell setup. Rendering uses the same snapshot.
+static bool g_cameraMap = false, g_cameraTown = false;
+
+#ifdef GAME_NV
+// Renderers and input use the same travel map classification.
+extern "C" __declspec(dllexport) bool __cdecl ClassicTownView(const char* id)
+{
+	return IsTownWorld(id);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl ClassicOverworldView(const char* id)
+{
+	return IsOverworld(id);
+}
+#endif
+
+bool OnTravelMap(PlayerCharacter* player)
+{
+#ifdef GAME_NV
+	auto* world = player && player->parentCell ? player->parentCell->worldSpace : nullptr;
+	return world && world->str0C0.m_data &&
+        (IsOverworld(world->str0C0.m_data) || ClassicTownView(world->str0C0.m_data));
+#else
+	return false;
+#endif
+}
+
+bool InTravelTown(PlayerCharacter* player)
+{
+#ifdef GAME_NV
+	return OnTravelMap(player) && ClassicTownView(player->parentCell->worldSpace->str0C0.m_data);
+#else
+	return false;
+#endif
+}
+
+// The town map spans the whole starter cell even on wide displays.
+static float TownWidth()
+{
+	float aspect = ClientAspect();
+	return 2048.f / (aspect > 0 && aspect < 1 ? aspect : 1.f);
+}
+
+#ifdef GAME_NV
+static float entryRadius = 384;
+float TravelEntryRadius()
+{
+	return g_goal.active || g_wantForward ? 0.f : entryRadius;
+}
+
+void ClassicTravel(PlayerCharacter* player, TESObjectREFR* marker, bool teleport)
+{
+	if (!teleport)
+	{
+		SetGoal(player, marker->posX, marker->posY, marker->posZ, nullptr);
+		return;
+	}
+	ClearGoal();
+	g_wantForward = false;
+	ExploreReset();
+	MinimapReset();
+	// FalloutNV 1.4.0.525 MoveToMarker handles the exterior cell change.
+	using MoveToMarker = void (__cdecl*)(TESObjectREFR*, TESObjectREFR*, float, float, float);
+	reinterpret_cast<MoveToMarker>(0x005CCB20)(player, marker, 0, 0, 0);
+}
+#endif
+
 static void MouseWalk(PlayerCharacter* player, const float* camPos, const float* dir, const float* right, const float* up)
 {
 	g_wantForward = false;
@@ -701,21 +786,25 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 	// W, A, S, D walk up, left, down and right on the screen: the player turns that way and walks
 	// forward (Forward stays the game's; the others are switched off in IsoSetup). Not in a fight
 	// outside the player's turn.
-	if (budget != 0 && GetForegroundWindow() == g_hwnd)
+	const bool town = InTravelTown(player);
+	if (town) ClearGoal();
+	if (!town && budget != 0 && GetForegroundWindow() == g_hwnd)
 	{
 		auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) ? 1.0f : 0.0f; };
 		float across = held('D') - held('A'), upward = held('W') - held('S');
+#ifdef CLASSIC_DIAGNOSTICS
 		static float was[2] = { 0, 0 };	// for the log: a key change, with where the player is
 		if (across != was[0] || upward != was[1])
 		{
-			Log("keys: walk %+.0f %+.0f; player at (%.0f %.0f), view yaw %.0f", across, upward, player->posX, player->posY, g_isoYaw);
+			Log("keys: walk %+.0f %+.0f; player at (%.0f %.0f), view yaw %.0f", across, upward, player->posX, player->posY, OnTravelMap(player) ? 0.f : g_isoYaw);
 			was[0] = across;
 			was[1] = upward;
 		}
+#endif
 		if (across != 0 || upward != 0)
 		{
 			ClearGoal();
-			player->rotZ = g_isoYaw * 3.14159265f / 180 + atan2f(across, upward);	// screen up = the camera's heading
+			player->rotZ = (OnTravelMap(player) ? 0.f : g_isoYaw) * 3.14159265f / 180 + atan2f(across, upward);	// screen up = the camera's heading
 			g_wantForward = true;
 			return;
 		}
@@ -727,12 +816,21 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 		&& GetGameClientRect(client) && cursor.x >= 0 && cursor.y >= 0 && cursor.x < client.right && cursor.y < client.bottom;
 	if (haveCursor)
 	{
-		float halfWidth = g_isoOrthoWidth / 2;
+		const bool map = OnTravelMap(player);
+		float halfWidth = map ? g_isoOrthoWidth : g_isoOrthoWidth / 2;
 		float halfHeight = halfWidth * client.bottom / client.right;
 		float sx = (cursor.x * 2.0f / client.right - 1) * halfWidth;
 		float sy = (1 - cursor.y * 2.0f / client.bottom) * halfHeight;
 		float origin[3], hit[3];
-		for (int i = 0; i < 3; ++i) origin[i] = camPos[i] + right[i] * sx + up[i] * sy;
+		const float downRay[3] = { 0, 0, -1 };
+		if (map)
+		{
+			origin[0] = (town ? 2048.f : player->posX) + right[0] * sx - right[1] * sy;
+			origin[1] = (town ? 2048.f : player->posY) + right[1] * sx + right[0] * sy;
+			origin[2] = player->posZ + g_isoDistance;
+			dir = downRay;
+		}
+		else for (int i = 0; i < 3; ++i) origin[i] = camPos[i] + right[i] * sx + up[i] * sy;
 		float t = (player->posZ - origin[2]) / dir[2];	// dir[2] is never 0: pitch is below horizontal
 		for (int i = 0; i < 3; ++i) hit[i] = origin[i] + dir[i] * t;
 		// The real surface when the collision world has one there (slopes, stairs, upper floors).
@@ -741,8 +839,10 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 		// Where a walk order goes (PickWalkSurface, ray.cpp), worked out only for one: it picks the drawn scene.
 		float ground[3];
 		auto aim = [&]() { if (!onSurface || !PickWalkSurface(player->parentCell, origin, dir, cutZ, ground)) memcpy(ground, hit, sizeof ground); };
+#ifdef CLASSIC_DIAGNOSTICS
 		memcpy(g_cursorRay, origin, sizeof origin);	// for "!drawn here"
 		memcpy(g_cursorRay + 3, dir, 3 * sizeof(float));
+#endif
 
 		bool down = MouseButtonDown(VK_LBUTTON);
 		static bool wasDown = false;
@@ -753,7 +853,12 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 		DWORD now = GetTickCount();
 		// A click on the bar or the aimed-shot panel is for them, not an order in the world.
 		if (HudMouse((float)cursor.x, (float)cursor.y, (float)client.bottom, pressed)
-			|| MinimapContains((float)cursor.x, (float)cursor.y, (float)client.right, (float)client.bottom)) down = pressed = false;
+			|| (!town && MinimapContains((float)cursor.x, (float)cursor.y, (float)client.right, (float)client.bottom))) down = pressed = false;
+#ifdef GAME_NV
+		if (pressed && map && budget < 0 && PickTravelDestination(player, origin[0], origin[1]))
+			down = pressed = holdWalk = false;
+		if (town) { holdWalk = false; return; }
+#endif
 		if (pressed)
 			Log("pick: cursor (%ld %ld) -> world (%.0f %.0f %.0f); player (%.0f %.0f %.0f)",
 				cursor.x, cursor.y, hit[0], hit[1], hit[2], player->posX, player->posY, player->posZ);
@@ -837,7 +942,9 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 	if (g_goal.active) FollowGoal(player);
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 static void ActionsFrame();	// S6 logger, defined with the actor code below
+#endif
 static void HideLandLod(bool hide);	// below, by IsoOff
 extern float g_isoCutHeight, g_isoCamPos[3], g_isoCutZ;	// S5, defined with the ceiling cut below
 static float g_ghostFloorZ = -1e30f;	// a ghost's part below this (the player's feet) is drawn solid
@@ -856,6 +963,13 @@ bool WorldToScreen(const float p[3], POINT* out)
 	float halfWidth = g_isoOrthoWidth / 2, halfHeight = halfWidth * client.bottom / client.right;
 	float x = (d[0] * right[0] + d[1] * right[1]) / halfWidth;
 	float y = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / halfHeight;
+	auto* player = PlayerCharacter::GetSingleton();
+	if (OnTravelMap(player))
+	{
+		const bool town = InTravelTown(player);
+		x = (p[0] - (town ? 2048.f : player->posX)) / g_isoOrthoWidth;
+		y = (p[1] - (town ? 2048.f : player->posY)) / (2 * halfHeight);
+	}
 	out->x = (LONG)((x + 1) / 2 * client.right);
 	out->y = (LONG)((1 - y) / 2 * client.bottom);
 	return true;
@@ -1226,7 +1340,9 @@ static void __fastcall SunUpdateHook(void* sun, void*, void* a, void* b)
 
 static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData)
 {
+#ifdef CLASSIC_DIAGNOSTICS
 	ActionsFrame();
+#endif
 	CombatFrame();
 	if (g_iso)
 	{
@@ -1281,7 +1397,10 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 			Log("mode: the game went to first person; third person asked for again");
 		}
 		const float deg = 3.14159265f / 180;
-		float sy = sinf(g_isoYaw * deg), cy = cosf(g_isoYaw * deg);
+		const bool map = g_cameraMap;
+		const bool town = g_cameraTown;
+		float yaw = map ? 0.f : g_isoYaw;
+		float sy = sinf(yaw * deg), cy = cosf(yaw * deg);
 		float sp = sinf(g_isoPitch * deg), cp = cosf(g_isoPitch * deg);
 		// Camera axes in world space; yaw 0 looks north (+Y), pitch is degrees below horizontal.
 		float dir[3]   = { sy * cp, cy * cp, -sp };
@@ -1298,8 +1417,8 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		}
 		float* pos = (float*)(node + 0x58);
 		float back = g_isoDistance;
-		pos[0] = player->posX - dir[0] * back;
-		pos[1] = player->posY - dir[1] * back;
+		pos[0] = (town ? 2048.f : player->posX) - dir[0] * back;
+		pos[1] = (town ? 2048.f : player->posY) - dir[1] * back;
 		// The height the view follows eases after the player's, about a quarter second behind: following it
 		// at once bobbed the whole picture over rocks, rubble and stairs (YouTube comment, 2026-12-18). A
 		// change of more than 300 (a door, an elevator, a load) is taken at once.
@@ -1334,7 +1453,8 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		lastZoomTick = nowTick;
 		if (dt < 0.001f) dt = 0.001f;
 		if (dt > 0.1f) dt = 0.1f;
-		if (g_isoBaseWidth > 0)
+		if (town) g_isoOrthoWidth = TownWidth();
+		else if (g_isoBaseWidth > 0)
 		{
 			g_zoomFactor = SmoothZoom(g_zoomFactor, g_zoomTarget, dt);
 			g_isoOrthoWidth = g_isoBaseWidth * g_zoomFactor;
@@ -1366,7 +1486,14 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		// stayed on the body, which walked about gazing at the ceiling or its feet (user, 2026-12-16). The
 		// mode's own shots are steered by their own pitch (the projectile hook).
 		player->rotX = 0;
-		MouseWalk(player, pos, dir, right, up);
+		// The host draws the overworld from above. Native camera occlusion
+		// would scan unloading cells for objects between the tilted camera and player.
+#ifdef GAME_NV
+		if (map && player->parentCell->cellState != TESObjectCELL::kCellLoadState_Attached)
+			g_wantForward = false;
+		else
+#endif
+			MouseWalk(player, pos, dir, right, up);
 		// Fade what hides the player, outdoors and in (indoors the ceiling cut takes what is above the
 		// head; walls between the camera and the player are faded here).
 		OccludersFrame();
@@ -1375,7 +1502,7 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		{
 			lastOccluders = GetTickCount();
 			float toCamera[3] = { -dir[0], -dir[1], -dir[2] };
-			OccludersUpdate(player, toCamera, g_fadeIndoors || !(*((UInt8*)player->parentCell + 0x24) & 1), g_roofCutOn ? 0 : g_isoDistance);	// under the roof cut the rocks are cut already
+			OccludersUpdate(player, toCamera, !map && (g_fadeIndoors || !(*((UInt8*)player->parentCell + 0x24) & 1)), g_roofCutOn ? 0 : g_isoDistance);	// under the roof cut the rocks are cut already
 			HideLandLod(true);
 			RoofTick(player, toCamera);
 		}
@@ -1830,8 +1957,10 @@ typedef void (__thiscall* SetupCamera_t)(void* renderer, const float* pos, const
 	const float* right, const CamFrustum* frustum, const float* viewport);
 static SetupCamera_t g_origSetupCamera = nullptr;
 static bool g_cutOn = false;	// the cut's clip plane is switched on right now
+#ifdef CLASSIC_DIAGNOSTICS
 static int g_camDebug = 0;		// camera set-ups still to log ("!camdbg")
 static int g_passDraws = 0, g_passTriangles = 0, g_passBig = 0;	// draw calls since the last camera set-up, their triangles, and how many had 500 or more
+#endif
 
 // ---- the player's ring, on the floor ----------------------------------------------------------------
 // Drawn into the world's own picture and tested against its depth, after the world and before the image
@@ -1849,7 +1978,9 @@ static float g_ringReach = 0;		// the move ring's radius; 0 = none
 static int g_worldDraws = 0;		// draws with the isometric camera this frame
 static IDirect3DSurface9* g_worldTarget = nullptr, *g_worldDepth = nullptr;	// not held: valid within the frame only
 static bool g_ringDone = false;		// the frame's ring is in (or the moment for it has passed)
+#ifdef CLASSIC_DIAGNOSTICS
 static int g_ringDebug = 0;			// frames still to trace ("!ringdbg")
+#endif
 // The slope under the player's ring: heights over the feet at kRingSamples points round it, and the
 // plane through the feet that fits them best (g_ringTilt: the rise per unit of cos and sin of the angle,
 // times the radius). The ring lies on that plane instead of sinking into a slope's upper side (the
@@ -1913,7 +2044,9 @@ static void __fastcall SetupCameraHook(void* renderer, void*, const float* pos, 
 		memcpy(g_ringCam.right, right, sizeof g_ringCam.right);
 		g_ringCam.frustum = *frustum;
 	}
+#ifdef CLASSIC_DIAGNOSTICS
 	if (g_ringDebug) Log("ringdbg camera set up: isometric %d, %d world draws so far", g_isoCamOn, g_worldDraws);
+#endif
 	bool cut = g_isoCamOn && g_isoCutHeight > 0;
 	if (cut)
 	{
@@ -1931,6 +2064,7 @@ static void __fastcall SetupCameraHook(void* renderer, void*, const float* pos, 
 	device->GetRenderState(D3DRS_CLIPPLANEENABLE, &planes);
 	device->SetRenderState(D3DRS_CLIPPLANEENABLE, cut ? planes | D3DCLIPPLANE1 : planes & ~D3DCLIPPLANE1);
 	g_cutOn = cut;
+#ifdef CLASSIC_DIAGNOSTICS
 	int draws = g_passDraws, triangles = g_passTriangles, big = g_passBig;
 	g_passDraws = g_passTriangles = g_passBig = 0;
 	if (g_camDebug > 0)	// "!camdbg": the next camera set-ups, with the fog the device has at that moment
@@ -1947,6 +2081,7 @@ static void __fastcall SetupCameraHook(void* renderer, void*, const float* pos, 
 			pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], frustum->right, frustum->nearPlane, frustum->farPlane, frustum->ortho,
 			cut, g_isoCutZ, vp.Width, vp.Height, fogOn, fogColour & 0xFFFFFF, *(float*)&fogStart, *(float*)&fogEnd);
 	}
+#endif
 }
 
 typedef HRESULT (__stdcall* DrawPrimitive_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
@@ -2004,7 +2139,9 @@ static void RingBand(IDirect3DDevice9* d, const float feet[3], float radius, flo
 static void DrawRing(IDirect3DDevice9* d, const char* when, bool rebind)
 {
 	g_ringDone = true;
+#ifdef CLASSIC_DIAGNOSTICS
 	if (g_ringDebug) Log("ringdbg ring's moment: %s, after %d world draws (target %p depth %p; wanted %d, reach %.0f)", when, g_worldDraws, g_worldTarget, g_worldDepth, g_ringPlayer, g_ringReach);
+#endif
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
 	D3DSURFACE_DESC desc;
 	if (!g_iso || !player || (!g_ringPlayer && g_ringReach <= 0) || !g_worldTarget || !g_worldDepth || FAILED(g_worldTarget->GetDesc(&desc))) return;
@@ -2076,8 +2213,10 @@ static void RingOnDraw(IDirect3DDevice9* d, UINT triangles)
 // Before the menus: the world's part of the frame is over.
 static void RingFrameEnd()
 {
+#ifdef CLASSIC_DIAGNOSTICS
 	if (!g_ringDone && g_ringDebug && (g_ringPlayer || g_ringReach > 0)) Log("ringdbg frame ended with no moment for the ring (%d world draws)", g_worldDraws);
 	if (g_ringDebug && !--g_ringDebug) Log("ringdbg done");
+#endif
 	g_ringDone = false;
 	g_worldDraws = 0;
 	g_worldTarget = g_worldDepth = nullptr;
@@ -2085,7 +2224,9 @@ static void RingFrameEnd()
 
 static HRESULT __stdcall SetRenderTargetHook(IDirect3DDevice9* d, DWORD index, IDirect3DSurface9* surface)
 {
+#ifdef CLASSIC_DIAGNOSTICS
 	if (g_ringDebug) Log("ringdbg target %lu -> %p (world's %p, %d world draws)", index, surface, g_worldTarget, g_worldDraws);
+#endif
 	IDirect3DSurface9* now = nullptr;
 	if (!g_ringDone && index == 0 && g_worldTarget && surface != g_worldTarget && g_worldDraws >= 20 && SUCCEEDED(d->GetRenderTarget(0, &now)) && now)
 	{
@@ -2098,7 +2239,9 @@ static HRESULT __stdcall SetRenderTargetHook(IDirect3DDevice9* d, DWORD index, I
 
 static HRESULT __stdcall StretchRectHook(IDirect3DDevice9* d, IDirect3DSurface9* from, const RECT* fromRect, IDirect3DSurface9* to, const RECT* toRect, D3DTEXTUREFILTERTYPE filter)
 {
+#ifdef CLASSIC_DIAGNOSTICS
 	if (g_ringDebug) Log("ringdbg copy %p -> %p (world's %p, %d world draws)", from, to, g_worldTarget, g_worldDraws);
+#endif
 	if (!g_ringDone && from && from == g_worldTarget && g_worldDraws >= 20) DrawRing(d, "copy out of the world's target", true);
 	return g_origStretchRect(d, from, fromRect, to, toRect, filter);
 }
@@ -2123,7 +2266,7 @@ static void DrawFoeArrows(IDirect3DDevice9* d)
 	if (FAILED(got)) return;
 	static std::vector<RingVertex> map;
 	map.clear();
-	bool mapShown = MinimapBuild((float)desc.Width, (float)desc.Height, g_isoYaw, map, &clip);
+	bool mapShown = !InTravelTown(PlayerCharacter::GetSingleton()) && MinimapBuild((float)desc.Width, (float)desc.Height, OnTravelMap(PlayerCharacter::GetSingleton()) ? 0.f : g_isoYaw, map, &clip);
 	if (!n && !mapShown) return;
 	IDirect3DStateBlock9* saved = nullptr;
 	if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved) return;
@@ -2227,7 +2370,9 @@ struct LiftCut
 	IDirect3DDevice9* device; DWORD planes; bool lifted;
 	LiftCut(IDirect3DDevice9* d, UINT triangles) : device(d), planes(0), lifted(false)
 	{
+#ifdef CLASSIC_DIAGNOSTICS
 		++g_passDraws; g_passTriangles += triangles; if (triangles >= 500) ++g_passBig;
+#endif
 		RingOnDraw(d, triangles);
 		// Two triangles and no depth test: a full-screen rectangle. (Light shafts in a room are two
 		// triangles too, with the depth test on: those stay cut, or they stand up out of the room.)
@@ -2283,6 +2428,7 @@ struct ParticleScale
 	if (!g_particleShader || !g_isoCamOn || FAILED(d->GetVertexShaderConstantF(14, previous, 1))) return;
 	const CamFrustum& f = g_ringCam.frustum;
 	float scale[4] = { 2 / (f.right - f.left), 2 / (f.top - f.bottom), 0, 0 };
+#ifdef CLASSIC_DIAGNOSTICS
 	static bool logged = false;
 	if (!logged)
 	{
@@ -2291,6 +2437,7 @@ struct ParticleScale
 		Log("renderer: particle scale %.4f %.4f with the isometric camera (the game's %.4f %.4f)", scale[0], scale[1], was[0], was[1]);
 		logged = true;
 	}
+#endif
 	if (SUCCEEDED(d->SetVertexShaderConstantF(14, scale, 1))) device = d;
 	}
 };
@@ -2307,7 +2454,9 @@ static HRESULT __stdcall DrawHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UI
 // was a ring on the floor (2026-11-24). The shader property's own "ZBuffer write" flag changed nothing. So,
 // while anything is ghosted, a blended draw that would write depth is drawn without: a ghost is the only
 // big thing drawn so; the engine's own fading-in objects lose their depth for the half second they fade.
+#ifdef CLASSIC_DIAGNOSTICS
 static int g_ghostDraws = 0;	// such draws since the last camera set-up (debug "!camdbg")
+#endif
 static HRESULT __stdcall DrawIndexedHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT vertices, UINT start, UINT count)
 {
 	if (g_reloadedPass && *g_reloadedPass) return g_origDrawIndexed(d, type, base, minIndex, vertices, start, count);
@@ -2317,7 +2466,9 @@ static HRESULT __stdcall DrawIndexedHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE t
 	if (g_iso && OccludersGhosting() && SUCCEEDED(d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend)) && blend
 		&& SUCCEEDED(d->GetRenderState(D3DRS_ZWRITEENABLE, &write)) && write)
 	{
+#ifdef CLASSIC_DIAGNOSTICS
 		++g_ghostDraws;
+#endif
 		// Its part below the player's feet first, solid: Vault 101's rooms are built of kit pieces whose one
 		// mesh is a wall and the floor before it, and a wall ghosted in front of the player took its floor
 		// along: black patches round the player that moved as the player walked (2026-12-16). Below the feet
@@ -2416,8 +2567,10 @@ static void __fastcall MuzzleAimHook(TESObjectREFR* projectile)
 	((void (__fastcall*)(TESObjectREFR*))G(0x007CA1C0, 0x009BD860))(projectile);
 	if (!g_steerShot) return;
 	float dx = g_shotAim[0] - projectile->posX, dy = g_shotAim[1] - projectile->posY, dz = g_shotAim[2] - projectile->posZ;
+#ifdef CLASSIC_DIAGNOSTICS
 	static int shown = 0;
 	if (shown++ < 12) Log("    muzzle (%.0f %.0f %.0f), to the aim point %.0f across %.0f up", projectile->posX, projectile->posY, projectile->posZ, sqrtf(dx * dx + dy * dy), dz);
+#endif
 	float lift;
 	projectile->rotZ = atan2f(dx, dy) + CombatShotDeflection(&lift);	// a rolled miss goes wide, and up close over the target
 	projectile->rotX = -atan2f(dz, sqrtf(dx * dx + dy * dy)) - lift;	// positive pitch looks down
@@ -2434,10 +2587,14 @@ static void __fastcall MuzzleAimHook(TESObjectREFR* projectile)
 static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2, UInt32 a3, float x, float y, float z,
 	float heading, float pitch, UInt32 a9, UInt32 a10, UInt32 a11, UInt32 a12, UInt32 a13, UInt32 a14, UInt32 a15)
 {
+#ifdef CLASSIC_DIAGNOSTICS
 	static int logged = 0;
+#endif
 	bool mine = g_iso && g_playerTarget && shooter == (UInt32)PlayerCharacter::GetSingleton();
+#ifdef CLASSIC_DIAGNOSTICS
 	static TESObjectREFR* loggedFor = nullptr;	// the shot log starts again for each new target
 	if (mine && g_playerTarget != loggedFor) { loggedFor = g_playerTarget; logged = 0; }
+#endif
 	if (mine)
 	{
 		g_shotAim[0] = g_playerTarget->posX;
@@ -2463,12 +2620,14 @@ static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2
 		UInt8* spine = creature ? FindBone(targetNode, "Bip01 Spine") : nullptr;
 		if (spine) memcpy(g_shotAim, spine + 0x8C, 12);
 		bool aimed = CombatAimPoint(g_shotAim);	// an aimed shot: at the body part's bone
+#ifdef CLASSIC_DIAGNOSTICS
 		if (logged < 12)
 		{
 			PlayerCharacter* me = PlayerCharacter::GetSingleton();
 			Log("  projectile: player's shot%s, aim point (%.0f %.0f %.0f), player (%.0f %.0f %.0f), target feet (%.0f %.0f %.0f) radius %.0f", aimed ? ", aimed at a bone" : "",
 				g_shotAim[0], g_shotAim[1], g_shotAim[2], me->posX, me->posY, me->posZ, g_playerTarget->posX, g_playerTarget->posY, g_playerTarget->posZ, body ? body[3] : 0);
 		}
+#endif
 	}
 	else if (g_iso)
 	{
@@ -2489,6 +2648,7 @@ static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2
 	}
 	void* projectile = ((CreateProjectile_t)G(0x007C9D80, 0x009BCA60))(form, shooter, a2, a3, x, y, z, heading, pitch, a9, a10, a11, a12, a13, a14, a15);
 	g_steerShot = false;
+#ifdef CLASSIC_DIAGNOSTICS
 	if (mine && projectile && logged++ < 12)
 	{
 		TESObjectREFR* p = (TESObjectREFR*)projectile;
@@ -2503,6 +2663,7 @@ static void* __cdecl CreateProjectileHook(UInt32 form, UInt32 shooter, UInt32 a2
 			*(float*)((UInt8*)p + 0xCC), struck ? struck->refID : 0, struck ? RefName(struck) : (impact ? "(the world)" : "none"),
 			at ? at[0] : 0.0f, at ? at[1] : 0.0f, at ? at[2] : 0.0f);
 	}
+#endif
 	return projectile;
 }
 
@@ -2588,6 +2749,7 @@ int AnimAction(TESObjectREFR* actor)
 	return ((SInt16 (__thiscall*)(void*))(*(void***)process)[G(0x3E0, 0x3E4) / 4])(process);
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // "!actions N": for N seconds, log every change of animation action for the player and the three
 // nearest actors. Called every frame from the camera hook.
 static DWORD g_actionsUntil = 0;
@@ -2635,6 +2797,7 @@ static void TrackTick()
 	Log("  track: %s| player hp %.0f at (%.0f %.0f)", line.c_str(), ActorValue(player, 16), player->posX, player->posY);
 	if (GetTickCount() >= g_trackUntil) g_trackUntil = 0;
 }
+#endif
 
 // xNVSE's DisableControl also stops the plugin's own TapControl unless it is told to block only the player's
 // presses (mask 1), which is all FOSE's ever blocks: in New Vegas the Attack the plugin pressed never fired
@@ -2733,7 +2896,33 @@ static bool g_lockKeys = false;
 static bool g_attackBlocked = true;
 static bool g_attackOnRelease = false;	// Attack is given back once the left button is up (the 1ST click would fire)
 static bool g_firstOnRelease = false;	// first person is asked for once more when F is up
-static bool g_forwardHeld = false;
+// Remember the actual pressed key so a rebind or camera switch releases the right one.
+static int g_forwardKey = -1;
+static void SetForward(bool walk)
+{
+	int key = walk ? 17 : -1;
+#ifdef GAME_NV
+	if (walk)
+	{
+		UInt8* input = *(UInt8**)0x011F35CC; // OSInputGlobals, as in AfterControlLine
+		key = input ? input[0x1B94] : -1; // keyboard control 0 = Forward
+		if (key == 0xFF) key = input[0x1BB0] < 8 ? 256 + input[0x1BB0] : -1;
+	}
+#endif
+	if (key == g_forwardKey) return;
+	char line[32];
+	if (g_forwardKey >= 0)
+	{
+		sprintf_s(line, "ReleaseKey %d", g_forwardKey);
+		RunConsoleLine(line);
+	}
+	g_forwardKey = key;
+	if (key >= 0)
+	{
+		sprintf_s(line, "HoldKey %d", key);
+		RunConsoleLine(line);
+	}
+}
 static void* g_setupCell = nullptr;	// the cell the camera and light are currently set up for
 // Interior lighting data we changed, with the original values. A cell has its own block (+0x44) and
 // may also point at a shared lighting template (+0xD8, same layout at template +0x18); which of the two
@@ -2817,6 +3006,9 @@ static void LoadConfig(bool reload = false)
 	}
 	g_config.distance = num("Camera", "Distance", 4000);
 	g_config.width = num("Camera", "Width", 1600);
+#ifdef GAME_NV
+	entryRadius = num("Travel", "EnterRadius", 384);
+#endif
 	g_config.interiorDistance = num("Camera", "InteriorDistance", 1500);
 	g_config.interiorWidth = num("Camera", "InteriorWidth", 1500);
 	g_config.cutHeight = num("Camera", "CutHeight", 160);
@@ -2865,6 +3057,7 @@ static void LoadConfig(bool reload = false)
 
 static void NudgeZoom(float notches)
 {
+	if (g_iso && InTravelTown(PlayerCharacter::GetSingleton())) return;
 	g_zoomTarget = StepZoom(g_zoomTarget, g_config.zoomStep, notches, g_config.zoomMin, g_config.zoomMax);
 	Log("camera: zoom %.2fx (target width %.0f)", g_zoomTarget, g_isoBaseWidth * g_zoomTarget);
 }
@@ -2982,6 +3175,36 @@ static void ApplyLook(bool on)
 	Log("mode: classic look %s", on ? "on" : "off");
 }
 
+#ifdef GAME_NV
+// Called on cell setup and configuration reload, before manual zoom smoothing.
+static void RefreshTravelWidth(PlayerCharacter* player, bool map, bool town)
+{
+	if (!player || !player->parentCell) return;
+	auto* space = player->parentCell->worldSpace;
+	UInt32 world = space ? space->refID : 0;
+	const char* id = space ? space->str0C0.m_data : nullptr;
+	static bool wasMap = false;
+	ApplyMapExitZoom(wasMap, map, g_zoomFactor, g_zoomTarget, g_config.zoomMin, g_config.zoomMax);
+	wasMap = map;
+	g_sectionView = !map && IsTravelSection(id);
+	if (!map && !g_sectionView) return;
+	g_isoBaseWidth = TravelBaseWidth(map, town, g_config.width, town ? TownWidth() : 0.f);
+
+	static UInt32 loggedWorld = ~0u;
+	static float loggedWidth = 0;
+	if (loggedWorld == world && loggedWidth == g_isoBaseWidth) return;
+	loggedWorld = world;
+	loggedWidth = g_isoBaseWidth;
+	if (FILE* file = fopen((g_gameDir + "ClassicCamera.log").c_str(), "a"))
+	{
+		fprintf(file, "%08X %s map=%d town=%d section=%d base=%.0f width=%.0f\n",
+			world, id ? id : "-", map, town, g_sectionView, g_isoBaseWidth,
+			town ? g_isoBaseWidth : g_isoBaseWidth * g_zoomFactor);
+		fclose(file);
+	}
+}
+#endif
+
 // Camera and light for the cell the player is in: indoors gets the ceiling cut, the close camera and
 // brighter ambient light with the fog pushed away; outdoors gets the wide view and classic colour grading.
 // Cell layout (ButcherPeteFOSE): flags +0x24, bit 0 = interior; lighting data pointer +0x44.
@@ -2998,7 +3221,13 @@ static bool ApplyCellSettings(UInt8* cell)
 	}
 	g_isoDistance = interior ? g_config.interiorDistance : g_config.distance;
 	g_isoBaseWidth = interior ? g_config.interiorWidth : g_config.width;
-	g_isoOrthoWidth = g_isoBaseWidth * g_zoomFactor;
+	auto* mapPlayer = PlayerCharacter::GetSingleton();
+	g_cameraMap = OnTravelMap(mapPlayer);
+	g_cameraTown = g_cameraMap && InTravelTown(mapPlayer);
+#ifdef GAME_NV
+	RefreshTravelWidth(mapPlayer, g_cameraMap, g_cameraTown);
+#endif
+	g_isoOrthoWidth = g_cameraTown ? g_isoBaseWidth : g_isoBaseWidth * g_zoomFactor;
 	g_isoCutHeight = interior ? g_config.cutHeight : 0;
 	ApplyLook(g_classicLighting && g_config.classicLook && !interior);
 	return interior;
@@ -3080,9 +3309,17 @@ static void SetupForCell(PlayerCharacter* player)
 	UInt8* cell = (UInt8*)player->parentCell;
 	if (cell != g_setupCell || !g_classicLighting) LightCards(nullptr);
 	if (g_classicLighting && cell && (*(UInt32*)(cell + 0x24) & 1)) LightCards(player->parentCell);
-	if (cell == g_setupCell) return;
 	static bool wasInterior = false;
-	bool border = g_setupCell && !wasInterior && !(*(UInt32*)(cell + 0x24) & 1);
+	static CameraWorldKey lastWorld;
+	CameraWorldKey current;
+#ifdef GAME_NV
+	if (auto* space = player->parentCell->worldSpace)
+		current = {space->refID, space->str0C0.m_data};
+#endif
+	const bool sameWorld = lastWorld.matches(current);
+	if (cell == g_setupCell && sameWorld) return;
+	bool border = g_setupCell && sameWorld && !wasInterior && !(*(UInt32*)(cell + 0x24) & 1);
+	lastWorld = current;
 	g_setupCell = cell;
 	ExploreReset();
 	MinimapReset();
@@ -3092,7 +3329,8 @@ static void SetupForCell(PlayerCharacter* player)
 	bool interior = wasInterior = ApplyCellSettings(cell);
 	Log("mode: set up for an %s cell; player at (%.0f %.0f %.0f)", interior ? "interior" : "exterior",
 		player->posX, player->posY, player->posZ);
-	Log("mode:   cell %08X", ((TESForm*)player->parentCell)->refID);
+	Log("mode:   cell %08X world %08X section %d width %.0f", ((TESForm*)player->parentCell)->refID,
+		current.world, g_sectionView, g_isoOrthoWidth);
 }
 
 static void IsoSetup();
@@ -3165,11 +3403,7 @@ static void IsoOff(PlayerCharacter* player)
 	LightCards(nullptr);
 	RoofCut(false);
 	g_wantForward = false;
-	if (g_forwardHeld)
-	{
-		g_forwardHeld = false;
-		RunConsoleLine("ReleaseKey 17");
-	}
+	SetForward(false);
 	g_iso = false;
 	UInt8* hud = *(UInt8**)G(0x010762B4, 0x011D96C0);
 	Tile* crosshair = hud ? *(Tile**)(hud + 0x12C) : nullptr;
@@ -3242,6 +3476,37 @@ static void BoneLod(bool iso)
 }
 
 // Timer tick: the toggle key, first-person nav key, switching on after a load, per-cell setup, camera rotation & zoom.
+#ifdef GAME_NV
+// Only change the player's runtime movement cache. Leave SpeedMult and saves alone.
+// The engine invalidates these independently after equipment or condition changes.
+static void TravelSpeed(PlayerCharacter* player, bool active)
+{
+	using Cache = BaseProcess::Data2C;
+	static_assert(offsetof(Cache, walkSpeed) == 0x38 && offsetof(Cache, runSpeedMult) == 0x3C);
+	static Cache* last = nullptr;
+	static float walk = 0, run = 0;
+	auto* cache = player->baseProcess ? player->baseProcess->unk2C : nullptr;
+	if (!cache || (!active && !last)) return;
+	if (last != cache) walk = run = 0;
+	auto update = [&](float& speed, UInt32 flag, float& applied) {
+		if (!(cache->flags & flag)) { applied = 0; return; }
+		if (!active)
+		{
+			if (applied && speed == applied) speed /= kTravelScale;
+			applied = 0;
+		}
+		else if (speed > 0 && speed != applied)
+		{
+			speed *= kTravelScale;
+			applied = speed;
+		}
+	};
+	update(cache->walkSpeed, Cache::kCached_WalkSpeed, walk);
+	update(cache->runSpeedMult, Cache::kCached_RunSpeed, run);
+	last = active ? cache : nullptr;
+}
+#endif
+
 static void ModeTick()
 {
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
@@ -3255,6 +3520,12 @@ static void ModeTick()
 	bool zin = focused && ((GetAsyncKeyState(g_config.keyZoomIn) & 0x8000) || (GetAsyncKeyState(VK_ADD) & 0x8000));
 	bool zout = focused && ((GetAsyncKeyState(g_config.keyZoomOut) & 0x8000) || (GetAsyncKeyState(VK_SUBTRACT) & 0x8000));
 	bool map = focused && (GetAsyncKeyState(g_config.keyMinimap) & 0x8000);
+	const bool townView = inGame && InTravelTown(player);
+	if (townView)
+	{
+		toggle = fp = map = false;
+		g_fpNavMode = false;
+	}
 	if (toggle && !toggleWas && inGame && g_introRunning)
 	{
 		// The mode waits for the opening to end. The key did nothing one could see there, and each press quietly
@@ -3271,8 +3542,11 @@ static void ModeTick()
 		// shortcut: the view snaps a quarter turn; ease it when the look is worked on.
 		// Left turns the view the other way round since 0.1.6: Left turning it clockwise felt backwards
 		// (CheerfulOptimist, Nexus, 2026-12-17).
-		if (left && !leftWas) g_isoYaw += 90;
-		if (right && !rightWas) g_isoYaw -= 90;
+		if (!OnTravelMap(player))
+		{
+			if (left && !leftWas) g_isoYaw += 90;
+			if (right && !rightWas) g_isoYaw -= 90;
+		}
 		if (zin && !zinWas) NudgeZoom(1.0f);
 		if (zout && !zoutWas) NudgeZoom(-1.0f);
 		if (map && !mapWas) MinimapToggle();
@@ -3302,14 +3576,26 @@ static void ModeTick()
 		if (now != g_introRunning) Log("mode: the game's opening %s", now ? "is running: the mode waits" : "is over");
 		g_introRunning = now;
 	}
-	bool want = g_wantIso && !g_introRunning;
+	bool want = (townView || g_wantIso) && !g_introRunning;
 	if (inGame && want && !g_iso) IsoOn(player);
 	if (g_iso && !want) IsoOff(player);
 	if (g_iso && inGame) SetupForCell(player);
+#ifdef GAME_NV
+	static bool forwardBlocked = false;
+	bool town = townView && g_iso;
+	if (town != forwardBlocked)
+	{
+		RunConsoleLine(town ? "DisableControl 0" PLAYER_ONLY : "EnableControl 0");
+		forwardBlocked = town;
+	}
+	if (town) { ClearGoal(); g_wantForward = false; }
+	if (inGame) TravelSpeed(player, g_iso && !town && OnTravelMap(player));
+#endif
 	ShadowFade(g_iso);
 	BoneLod(g_iso);
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // ---- "!" debug commands in the autoexec file ---------------------------------
 static DWORD g_watchStopAt = 0;
 static DWORD g_npcLogUntil = 0;
@@ -4057,6 +4343,7 @@ static void DebugCommand(const char* command)
 	else
 		Log("unknown debug command or no camera: %s", command);
 }
+#endif
 
 float ActorValue(TESObjectREFR* actor, UInt32 code)
 {
@@ -4088,6 +4375,7 @@ double Condition(const char* name, TESObjectREFR* ref, void* arg)
 	return result;
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // ---- autoexec: console lines run once the main menu is up -------------------
 // Lines of Data\FOSE\Plugins\isometric_autoexec.txt. "wait N" pauses N seconds
 // (cell loads are asynchronous); lines starting with ';' are comments.
@@ -4189,6 +4477,7 @@ static DWORD WINAPI Watchdog(LPVOID)
 		}
 	}
 }
+#endif
 
 // A yes/no setting of the game's ini held at a value for as long as asked; then the player's own comes back.
 struct HeldSetting
@@ -4216,13 +4505,25 @@ static void Tick()
 #ifdef GAME_NV
 	UpdateMouseDevice();
 #endif
-	if (!g_mainThread) { g_mainThread = GetCurrentThreadId(); CloseHandle(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr)); }
+	if (!g_mainThread)
+	{
+		g_mainThread = GetCurrentThreadId();
+#ifdef CLASSIC_DIAGNOSTICS
+		CloseHandle(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr));
+#endif
+	}
+#ifdef CLASSIC_DIAGNOSTICS
 	g_lastBeat = GetTickCount();
+#endif
 	MarkRunning();
-	// Menu transitions in the log give tests a timeline (and prove MenuVisible on this exe).
+	// Load resets and message timing are needed in every build.
+#ifndef CLASSIC_DIAGNOSTICS
+	static const UInt32 watched[] = { kMenuType_Loading, kMenuType_Message };
+#else
 	static const UInt32 watched[] = { kMenuType_Start, kMenuType_Loading, kMenuType_HUDMain, kMenuType_Message, kMenuType_Dialog,	// Dialog: tools/talk.sh stops clicking when the talk is over
 		kMenuType_Inventory, kMenuType_Stats, kMenuType_Map, kMenuType_LevelUp,	// the Pip-Boy pages and the level-up page (it blocks saving)
 		kMenuType_Quantity, kMenuType_Tutorial };	// "how many?", the first-time help
+#endif
 	static bool was[_countof(watched)];
 	for (int i = 0; i < _countof(watched); ++i)
 	{
@@ -4342,6 +4643,7 @@ static void Tick()
 		}
 	dropPressWas = dropPress;
 
+#ifdef CLASSIC_DIAGNOSTICS
 	if (g_watchStopAt && GetTickCount() >= g_watchStopAt)
 	{
 		g_watchStopAt = 0;
@@ -4349,6 +4651,7 @@ static void Tick()
 	}
 	TrackTick();
 	NpcLogTick();
+#endif
 	ModeTick();
 	// After two minutes without a key the game sends its camera round the character. From above nothing shows it, but
 	// no Pip-Boy page opens until the player moves: the bar's INV, CHA, MAP and PIP were dead (2026-12-22).
@@ -4415,6 +4718,7 @@ static void Tick()
 		if (!wantCursor)
 			for (int i = 0; i < 16 && ShowCursor(FALSE) >= 0; ++i) {}
 		g_cursorWanted = wantCursor;
+#ifdef CLASSIC_DIAGNOSTICS
 		Log("cursor %s (was showing: %d)", wantCursor ? "wanted" : "released", showing);
 		// Why: the mode's state and the menus the game has open.
 		std::string open;
@@ -4434,15 +4738,12 @@ static void Tick()
 			*(UInt8*)0x0107A820, other, other ? "" : " (none)");
 		if (other) Log("cursor:   object +8 %d +9 %d +0x34 %d +0x38 %d; window in front %d", other[8], other[9], *(int*)(other + 0x34), other[0x38], GetForegroundWindow() == g_hwnd);
 #endif
+#endif
 	}
-	// shortcut: Forward is held through FOSE's HoldKey script command (scancode 17 = W), which
-	// assumes the default binding. Call the engine's movement input directly in Phase 2.
-	if (g_iso && g_wantForward != g_forwardHeld)
-	{
-		g_forwardHeld = g_wantForward;
-		RunConsoleLine(g_forwardHeld ? "HoldKey 17" : "ReleaseKey 17");
-	}
+	SetForward(g_iso && g_wantForward);
+#ifdef CLASSIC_DIAGNOSTICS
 	AutoexecTick();
+#endif
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -4540,6 +4841,7 @@ static DWORD WINAPI HookWindowThread(LPVOID)
 	return 0;
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // ---- exit and crash trace ----------------------------------------------------
 // Logs values on the current stack that look like return addresses into the game exe.
 // The exe has no frame pointers, so this is a scan, not a walk: expect some stale entries.
@@ -4605,6 +4907,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID processEnding)
 	}
 	return TRUE;
 }
+#endif
 
 // ---- FOSE entry points -------------------------------------------------------
 extern "C" {
@@ -4640,11 +4943,13 @@ __declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 	// took for malware in 0.1.6 and 0.1.6.1, and Nexus quarantined them (VirusTotal, 2026-12-19).
 	const char* dir = G(se->SE_VERSION >= 0x01030020, true) ? se->GetRuntimeDirectory() : nullptr;	// FOSE 1.3 beta 2
 	g_gameDir = dir ? dir : "";
+#ifdef CLASSIC_DIAGNOSTICS
 	g_log = fopen((g_gameDir + "isometric.log").c_str(), "w");
 	Log("isometric v%lu loaded (%s); script extender %08lX runtime %08lX imagebase %p",
 		kPluginVersion, G("Fallout 3", "New Vegas"), se->SE_VERSION, se->runtimeVersion, GetModuleHandle(nullptr));
 
 	AddVectoredExceptionHandler(1, CrashLogger);
+#endif
 	ApplySkin(g_gameDir);
 	InstallCameraHook();
 	InstallProjectileHook();

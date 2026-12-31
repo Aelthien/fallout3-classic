@@ -10,7 +10,12 @@ inline bool MouseButtonDown(int InButton) { return (GetAsyncKeyState(InButton) &
 #include <string>
 #include <vector>
 
+#ifdef CLASSIC_DIAGNOSTICS
 void Log(const char* fmt, ...);
+#else
+// Keep gameplay side effects outside diagnostic arguments.
+#define Log(...) ((void)0)
+#endif
 
 // Runs one console line; onRef = the reference it runs on (null: the console's own selection).
 // Main thread, between frames only (the timer tick), never from inside a hook.
@@ -93,6 +98,13 @@ extern bool g_floatText;	// hud.cpp: what people say in passing is written over 
 void IsoRingWanted(bool player, float reach);	// main.cpp: the rings to draw on the floor (reach 0 = no move ring)
 void HudBeforeDraw();	// every frame, before the menus are drawn: hides the game's crosshair and its prompt
 void HudDumpTree();	// debug: logs the HUD's tiles
+#ifdef GAME_NV
+bool OnTravelMap(PlayerCharacter* player);
+bool InTravelTown(PlayerCharacter* player);
+float TravelEntryRadius();
+bool PickTravelDestination(PlayerCharacter* player, float x, float y);
+void ClassicTravel(PlayerCharacter* player, TESObjectREFR* marker, bool teleport);
+#endif
 bool HudMouse(float x, float y, float clientHeight, bool pressed);	// true: the bar or the aimed-shot panel took the click
 
 // combat.cpp, for the HUD

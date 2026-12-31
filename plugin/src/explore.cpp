@@ -50,11 +50,20 @@ const std::vector<TESObjectCELL*>& ExploreCells()
 	PlayerCharacter* player = PlayerCharacter::GetSingleton();
 	TESObjectCELL* own = player ? player->parentCell : nullptr;
 	DWORD now = GetTickCount();
-	if (own == lastCell && now - last < 500) return cells;
+	// Teleport can detach neighbours while the parent cell stays the same.
+	// Rebuild the overworld list on each query and skip cells still streaming.
+#ifdef GAME_NV
+	const bool overworld = OnTravelMap(player);
+	auto ready = [overworld](TESObjectCELL* c) { return !overworld || c->cellState == TESObjectCELL::kCellLoadState_Attached; };
+#else
+	const bool overworld = false;
+	auto ready = [](TESObjectCELL*) { return true; };
+#endif
+	if (own && !overworld && own == lastCell && now - last < 500) return cells;
 	last = now;
-	lastCell = own;
+	lastCell = overworld ? nullptr : own;
 	cells.clear();
-	if (!own) return cells;
+	if (!own || !ready(own)) return cells;
 	cells.push_back(own);
 	UInt8* world = *(UInt8**)((UInt8*)own + 0xC0);
 	SInt32* coords = *(SInt32**)((UInt8*)own + G(0x44, 0x48));
@@ -68,7 +77,7 @@ const std::vector<TESObjectCELL*>& ExploreCells()
 			UInt32 key = ((UInt32)(coords[0] + dx) << 16) | ((UInt32)(coords[1] + dy) & 0xFFFF);
 			int guard = 0;
 			for (Entry* e = ((Entry**)map[2])[key % map[1]]; e && guard < 64 && !IsBadReadPtr(e, 12); e = e->next, ++guard)
-				if (e->key == key && e->cell) { cells.push_back(e->cell); break; }
+				if (e->key == key && e->cell && ready(e->cell)) { cells.push_back(e->cell); break; }
 		}
 	return cells;
 }
@@ -391,6 +400,7 @@ void ExploreTick()
 			HudLog(("You take " + name + (count > 1 ? " (" + std::to_string(count) + ")" : "") + ".").c_str());
 		}
 	}
+#ifdef CLASSIC_DIAGNOSTICS
 	static TESObjectREFR* logged = nullptr;
 	if (g_hover != logged)
 	{
@@ -398,6 +408,7 @@ void ExploreTick()
 		if (g_hover) Log("hover: %08X %s", g_hover->refID, RefName(g_hover));
 		else Log("hover: none");
 	}
+#endif
 	if (ExploreKeypadKey(g_hover))
 	{
 		PlayerCharacter* player = PlayerCharacter::GetSingleton();

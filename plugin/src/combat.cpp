@@ -90,6 +90,7 @@ void Queue(const char* line, TESObjectREFR* ref, DWORD delayMs = 0)
 // Where an actor stands (its reference) and where its body is drawn (its scene bound's middle), at the
 // start and end of its turn: Security Chief Hannon's body stood beside the player while his reference was
 // 500 away, and he was seen to teleport (user, 2026-12-16). Which one jumps.
+#ifdef CLASSIC_DIAGNOSTICS
 static void LogPlace(const char* when, TESObjectREFR* ref)
 {
 	UInt8* node = ref ? SceneNode(ref) : nullptr;
@@ -97,6 +98,7 @@ static void LogPlace(const char* when, TESObjectREFR* ref)
 	if (bound) Log("combat:   %08X %s at (%.0f %.0f %.0f), drawn at (%.0f %.0f %.0f) r %.0f, AI %d", ref->refID, when, ref->posX, ref->posY, ref->posZ,
 		bound[0], bound[1], bound[2], bound[3], *((UInt8*)ref + G(0xB4, 0xBC)));
 }
+#endif
 
 // Where each held actor was stopped. While it waits, the game walks its reference back toward its post with
 // its body frozen: Security Chief Hannon's body stood beside the player while his reference went 300 off,
@@ -565,7 +567,9 @@ void Sync()
 		{
 			Hold(g_refs[before->id]);
 			Log("combat:   %08X moved %.0f units and attacked %d time(s)", before->id, g_turnMoved, g_turnAttacks);
+#ifdef CLASSIC_DIAGNOSTICS
 			LogPlace("ends", g_refs[before->id]);
+#endif
 		}
 	}
 	g_currentId = c->id;
@@ -592,6 +596,7 @@ void Sync()
 	g_lastPos[0] = ref->posX;
 	g_lastPos[1] = ref->posY;
 	g_lastAction = AnimAction(ref);
+#ifdef CLASSIC_DIAGNOSTICS
 	Log("combat: round %d, turn of %08X (%s), %.0f AP", g_turns.Round(), c->id, c->team == 0 ? "player" : enemy ? "enemy" : "ally", c->ap);
 	if (c->team != 0) LogPlace("starts", ref);
 	if (c->team == 0) Log("combat:   player hp %.0f", ActorValue(ref, 16));
@@ -608,6 +613,7 @@ void Sync()
 				if (bound) WorldToScreen(bound, &middle);
 				if (WorldToScreen(feet, &at)) Log("combat:   enemy %08X at screen %ld %ld (drawn middle %ld %ld), hp %.0f", e.id, at.x, at.y, middle.x, middle.y, ActorValue(r, 16));
 			}
+#endif
 }
 
 // Who belongs in the fight. Until 2026-11-24 it was everyone in combat within kJoinRadius: Officer

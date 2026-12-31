@@ -9,6 +9,12 @@
 #include "fose/GameMenus.h"
 #include "fose/GameInterface.h"
 #include <deque>
+#ifdef GAME_NV
+#include <algorithm>
+#include "travel_view.h"
+#include "travel_world.h"
+#include "fose/GameExtraData.h"
+#endif
 #include <set>
 #include <map>
 #include <vector>
@@ -244,6 +250,226 @@ static int ButtonAt(Tile* panel, const std::vector<std::string>& names, float ux
 	return at;
 }
 
+#ifdef GAME_NV
+namespace {
+constexpr int travelRows = 8;
+struct Destination
+{
+	std::string name;
+	TESObjectREFR* marker;
+};
+int travelPage;
+UInt32 travelIds[travelRows], pendingTravel;
+bool teleportPending;
+UInt32 nearbyId, pendingEntry;
+TravelStop stop;
+
+TESObjectREFR* Arrival(TESObjectREFR* marker)
+{
+	// FNV ExtraLinkedRef (XLKR) holds the resolved REFR after BSExtraData.
+	struct LinkedRef : BSExtraData { TESObjectREFR* target; };
+	auto* link = reinterpret_cast<LinkedRef*>(marker->extraDataList.GetByType(0x51));
+	auto* ref = link ? link->target : nullptr;
+	return ref && ref->baseForm && ref->baseForm->refID == 0x3b ? ref : nullptr;
+}
+
+bool TravelMouse(float x, float y, bool pressed)
+{
+	auto* prompt = HudRoot()->GetChild("ClassicEntry");
+	if (nearbyId && prompt && Trait(prompt, kTileValue_visible))
+	{
+		static const std::vector<std::string> entryButtons = { "EnterLocation" };
+		bool over;
+		int hit = ButtonAt(prompt, entryButtons, x, y, &over);
+		if (pressed && hit == 0) pendingEntry = nearbyId;
+		if (over) return true;
+	}
+	Tile* panel = HudRoot()->GetChild("ClassicTravel");
+	if (!panel || !Trait(panel, kTileValue_visible)) return false;
+	static const auto names = [] {
+		std::vector<std::string> buttons = { "Previous", "Next" };
+		for (int i = 0; i < travelRows; ++i)
+		{
+			buttons.push_back("Move" + std::to_string(i));
+			buttons.push_back("Teleport" + std::to_string(i));
+		}
+		return buttons;
+	}();
+	bool inside;
+	int button = ButtonAt(panel, names, x, y, &inside);
+	if (pressed && button >= 0)
+	{
+		if (button < 2) travelPage += button ? 1 : -1;
+		else
+		{
+			// Carry only the form ID from camera input to the next gameplay tick.
+			pendingTravel = travelIds[(button - 2) / 2];
+			teleportPending = button % 2 != 0;
+		}
+	}
+	return inside;
+}
+
+bool TravelTick(bool show)
+{
+	UInt32 entry = pendingEntry;
+	pendingEntry = nearbyId = 0;
+	UInt32 request = pendingTravel;
+	pendingTravel = 0;
+	Tile* panel = HudRoot()->GetChild("ClassicTravel");
+	auto* prompt = HudRoot()->GetChild("ClassicEntry");
+	if (!panel)
+	{
+		if (prompt) SetNumber(prompt, kTileValue_visible, 0);
+		stop = {};
+		return false;
+	}
+	auto* player = PlayerCharacter::GetSingleton();
+	RECT client;
+	auto* cell = show && OnTravelMap(player) && CombatWalkBudget() < 0 &&
+		GetGameClientRect(client) && client.bottom > 0 ? player->parentCell->worldSpace->cell : nullptr;
+	bool local = cell && InTravelTown(player);
+	static UInt32 previousCell;
+	if (cell && cell->refID != previousCell) { travelPage = 0; previousCell = cell->refID; }
+	std::vector<Destination> places;
+	// The persistent cell contains map markers even outside the loaded grid.
+	if (cell) for (auto node = cell->objectList.Head(); node; node = node->next)
+	{
+		auto* ref = node->data;
+		if (!ref || !ref->baseForm || ref->baseForm->refID != 0x10) continue;
+		auto* extra = reinterpret_cast<ExtraMapMarker*>(ref->extraDataList.GetByType(kExtraData_MapMarker));
+		auto* name = extra && extra->data ? extra->data->fullName.name.m_data : nullptr;
+		if (name && *name && (!local || Arrival(ref))) places.push_back({ name, ref });
+	}
+	// Re-resolve the town entrance so a save loaded on a section map can leave.
+	// Legacy maps reserve local form 000E01 for the overworld.
+	static UInt32 overworld, entrance;
+	TESObjectREFR* exitMarker = nullptr;
+	if (cell && !local) overworld = player->parentCell->worldSpace->refID;
+	if (local)
+	{
+		auto* town = player->parentCell->worldSpace;
+		UInt32 id = overworld ? overworld : ((town->refID & 0xff000000) | 0xe01);
+		auto* form = LookupFormByID(id);
+		auto* root = form && form->typeID == kFormType_TESWorldSpace ? static_cast<TESWorldSpace*>(form) : nullptr;
+		// The source persistent cell can detach after MoveToMarker.
+		auto* saved = entrance ? LookupFormByID(entrance) : nullptr;
+		if (saved && saved->typeID == kFormType_TESObjectREFR)
+		{
+			auto* ref = static_cast<TESObjectREFR*>(saved);
+			auto* target = ref->baseForm && ref->baseForm->refID == 0x10 ? Arrival(ref) : nullptr;
+			if (target && target->parentCell && target->parentCell->worldSpace == town) exitMarker = ref;
+		}
+		if (!exitMarker && root && root->cell && root->str0C0.m_data && IsOverworld(root->str0C0.m_data))
+			for (auto node = root->cell->objectList.Head(); node; node = node->next)
+			{
+				auto* ref = node->data;
+				if (!ref || !ref->baseForm || ref->baseForm->refID != 0x10) continue;
+				auto* target = Arrival(ref);
+				if (target && target->parentCell && target->parentCell->worldSpace == town)
+				{
+					exitMarker = ref;
+					break;
+				}
+			}
+		if (exitMarker) places.push_back({ "Back to Overworld", exitMarker });
+	}
+	float radius = prompt && cell && !local ? TravelEntryRadius() : 0.f;
+	if (stop.ready(radius > 0, player ? player->posX : 0, player ? player->posY : 0, GetTickCount()))
+	{
+		TravelNearest nearest(radius);
+		const Destination* selected = nullptr;
+		for (const auto& place : places)
+		{
+			auto* ref = place.marker;
+			if (!Arrival(ref)) continue;
+			nearest.consider(ref->refID, ref->posX - player->posX, ref->posY - player->posY);
+			if (nearest.id == ref->refID) selected = &place;
+		}
+		if (selected)
+		{
+			nearbyId = nearest.id;
+			SetNumber(prompt, kTileValue_x, (MenuWidth(client) - Trait(prompt, kTileValue_width)) / 2);
+			if (auto* button = prompt->GetChild("EnterLocation"))
+				SetText(button, "label", "Enter Location  -  " + selected->name);
+		}
+	}
+	if (prompt) SetNumber(prompt, kTileValue_visible, nearbyId != 0);
+	// Recheck the exact displayed target after input, including distance and motion.
+	if (entry && entry == nearbyId) { request = entry; teleportPending = true; }
+	SetNumber(panel, kTileValue_visible, places.empty() ? 0.f : 1.f);
+	if (places.empty()) return false;
+	std::sort(places.begin(), places.end(), [](const Destination& a, const Destination& b) {
+		int order = _stricmp(a.name.c_str(), b.name.c_str());
+		return order ? order < 0 : a.marker->refID < b.marker->refID;
+	});
+	int last = ((int)places.size() - 1) / travelRows;
+	travelPage = std::clamp(travelPage, 0, last);
+	int first = travelPage * travelRows;
+	int count = (std::min)(travelRows, (int)places.size() - first);
+	SetNumber(panel, kTileValue_x, MenuWidth(client) - Trait(panel, kTileValue_width) - 24);
+	SetNumber(panel, kTileValue_height, 36.f + count * 38);
+	std::string title = local ? "Sections" : "Locations";
+	SetText(panel, "Title", last ? title + "  " + std::to_string(travelPage + 1) + "/" + std::to_string(last + 1) : title);
+	if (auto* prev = panel->GetChild("Previous")) SetNumber(prev, kTileValue_visible, travelPage > 0);
+	if (auto* next = panel->GetChild("Next")) SetNumber(next, kTileValue_visible, travelPage < last);
+	for (int i = 0; i < travelRows; ++i)
+	{
+		travelIds[i] = i < count ? places[first + i].marker->refID : 0;
+		for (std::string action : { "Move", "Teleport" })
+		{
+			auto* button = panel->GetChild((action + std::to_string(i)).c_str());
+			if (!button) continue;
+			SetNumber(button, kTileValue_visible, i < count && !(local && action == "Move"));
+			if (i < count)
+			{
+				bool enter = action == "Teleport" && Arrival(places[first + i].marker);
+				auto& place = places[first + i];
+				SetText(button, "label", place.marker == exitMarker ? place.name : (enter ? "Enter" : action) + "  " + place.name);
+			}
+		}
+	}
+	if (request) for (auto& place : places)
+		if (place.marker->refID == request)
+		{
+			if (local && !teleportPending) break;
+			auto* target = place.marker == exitMarker ? exitMarker :
+				(local || teleportPending) ? Arrival(place.marker) : nullptr;
+			if (entry && !target) break;
+			if (!local && target) entrance = place.marker->refID;
+			nearbyId = 0;
+			stop = {};
+			if (prompt) SetNumber(prompt, kTileValue_visible, 0);
+			ClassicTravel(player, target ? target : place.marker, target || teleportPending);
+			break;
+		}
+	return true;
+}
+}
+
+bool PickTravelDestination(PlayerCharacter* player, float x, float y)
+{
+	auto* cell = player->parentCell->worldSpace->cell;
+	if (!cell) return false;
+	UInt32 best = 0;
+	float nearest = 0;
+	for (auto node = cell->objectList.Head(); node; node = node->next)
+	{
+		auto* ref = node->data;
+		if (!ref || !ref->baseForm || ref->baseForm->refID != 0x10 || !Arrival(ref)) continue;
+		// NVBridge draws a 48-unit cube at four times reference scale.
+		float dx = x - ref->posX, dy = y - ref->posY, half = 96 * ref->scale;
+		if (dx < -half || dx > half || dy < -half || dy > half) continue;
+		float d = dx * dx + dy * dy;
+		if (!best || d < nearest) { best = ref->refID; nearest = d; }
+	}
+	if (!best) return false;
+	pendingTravel = best;
+	teleportPending = true;
+	return true;
+}
+#endif
+
 static float g_clientHeight = 720;	// window height in pixels, last seen by the mouse code
 static const int kAimRows = 6;
 
@@ -265,6 +491,9 @@ bool HudMouse(float x, float y, float clientHeight, bool pressed)
 		else if (pressed) CombatAimCancel();
 		return true;
 	}
+	#ifdef GAME_NV
+	if (TravelMouse(x * MenuScaleX(), y * units, pressed)) return true;
+#endif
 	if (Trait(bar, kTileValue_visible) == 0) return false;
 	static std::vector<std::string> names;
 	if (names.empty()) for (const auto& button : kButtons) names.push_back(button.tile);
@@ -359,10 +588,12 @@ static void AimPanelTick()
 		if (!used) continue;
 		SetText(row, "part", rows[i].first);
 		SetText(row, "hit", std::to_string(rows[i].second) + "%");
+#ifdef CLASSIC_DIAGNOSTICS
 		if (!was)	// for tests that drive the mouse: where each row is in the window
 			Log("aim panel: row %d %s %d%% at %.0f %.0f", i, rows[i].first.c_str(), rows[i].second,
 				(Trait(panel, kTileValue_x) + Trait(row, kTileValue_x) + Trait(row, kTileValue_width) / 2) / MenuScaleX(),
 				(Trait(panel, kTileValue_y) + Trait(row, kTileValue_y) + Trait(row, kTileValue_height) / 2) / units);
+#endif
 	}
 }
 
@@ -668,13 +899,21 @@ void HudTick(const std::string& status)
 	talking |= MenuVisible(kMenuType_ItemMod);
 	for (UInt32 type = kMenuType_CompanionWheel; type <= kMenuType_Trait; ++type) talking |= MenuVisible(type);
 #endif
-	SetNumber(bar, kTileValue_visible, g_iso && !talking ? 1.0f : 0.0f);
+	bool town = false;
+#ifdef GAME_NV
+	town = g_iso && InTravelTown(PlayerCharacter::GetSingleton());
+#endif
+	SetNumber(bar, kTileValue_visible, g_iso && !town && !talking ? 1.0f : 0.0f);
 	FloatTick(HudRoot(), !talking);
 	if (Tile* head = Classic() ? HudRoot()->GetChild("IsoHeadClassic") : nullptr)	// the add-on's frame round the talking head
 		SetNumber(head, kTileValue_visible, TalkActive() ? 1.0f : 0.0f);
 	AimPanelTick();
-	RingTick(g_iso && !talking);
-	QuestLogTick(g_iso && !talking && !MenuMode());	// as the minimap; the Mod Configuration Menu keeps the HUD up behind it
+	RingTick(g_iso && !town && !talking);
+	bool tracker = g_iso && !talking && !MenuMode();
+#ifdef GAME_NV
+	if (TravelTick(tracker)) tracker = false;
+#endif
+	QuestLogTick(tracker);	// as the minimap; the Mod Configuration Menu keeps the HUD up behind it
 	if (Tile* hint = HudRoot()->GetChild("IsoFpHint"))
 	{
 		bool showHint = IsoFirstPersonHint() && !talking
@@ -760,6 +999,7 @@ void HudTick(const std::string& status)
 	if (Tile* end = bar->GetChild("IsoBtnEnd")) SetNumber(end, kTileValue_visible, fighting && playersTurn ? 1.0f : 0.0f);
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // Debug ("!hudtree"): the HUD's tiles with their text, to find where the game keeps what it shows.
 static void DumpTile(Tile* tile, int depth)
 {
@@ -777,3 +1017,4 @@ void HudDumpTree()
 	UInt8* hud = *(UInt8**)G(0x010762B4, 0x011D96C0);
 	if (Tile* root = hud ? *(Tile**)(hud + 4) : nullptr) DumpTile(root, 0);
 }
+#endif

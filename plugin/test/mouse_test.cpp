@@ -1,11 +1,29 @@
 #define DIRECTINPUT_VERSION 0x0800
 #include "../src/mouse_state.h"
 #include <cstdio>
+#include "../src/travel_view.h"
 
 #define CHECK(x) do { if (!(x)) { printf("mouse_test failed at %d: %s\\n", __LINE__, #x); return 1; } } while (0)
 
 int mouse_test()
 {
+	TravelStop stop;
+	CHECK(!stop.ready(true, 10, 20, 100));
+	CHECK(!stop.ready(true, 10, 20, 299));
+	CHECK(stop.ready(true, 10, 20, 300));
+	CHECK(!stop.ready(true, 12, 20, 301));
+	CHECK(!stop.ready(false, 12, 20, 600));
+	CHECK(!stop.ready(true, 12, 20, 601));
+	CHECK(stop.ready(true, 12, 20, 801));
+	TravelNearest nearest(384);
+	nearest.consider(1, 384, 1);
+	CHECK(!nearest.id);
+	nearest.consider(7, 384, 0);
+	CHECK(nearest.id == 7);
+	nearest.consider(6, 10, 12);
+	nearest.consider(4, -10, -12);
+	nearest.consider(2, 90, 100);
+	CHECK(nearest.id == 4);
 	MouseState mouse;
 	DIMOUSESTATE2 data = {};
 	data.lX = 13;
@@ -45,6 +63,27 @@ int mouse_test()
 	DIDEVICEOBJECTDATA motion[] = {{ DIMOFS_X, 8 }, { DIMOFS_Y, 3 }};
 	CHECK(mouse.Events(motion, sizeof(motion[0]), 2, false, false, true, 180) == 2);
 	CHECK(motion[0].dwData == 8 && motion[1].dwData == 3);
+	// A walk order must not reinsert a physical click after xNVSE has blocked it.
+	MouseState orders;
+	DIDEVICEOBJECTDATA click[] = {{ DIMOFS_BUTTON0, 0x80 }, { DIMOFS_BUTTON0, 0 }};
+	orders.Events(click, sizeof(click[0]), 2, false, true, true, 200);
+	orders.Press(1, 200);
+	orders.Press(2, 200);
+	data = {};
+	orders.Poll(&data, sizeof(data), true, true, true);
+	CHECK(orders.Held(0, 210) && orders.Held(1, 210));
+	CHECK(!data.rgbButtons[0] && !data.rgbButtons[1] && data.rgbButtons[2] == 0x80);
+	state = {};
+	orders.Poll(&state, sizeof(state), true, true, false);
+	CHECK(!state.rgbButtons[0]); // no stale click on menu entry
+	orders.Press(0, 250);
+	orders.Poll(&state, sizeof(state), true, true, false);
+	CHECK(state.rgbButtons[0] == 0x80); // menu still receives short clicks
+	state = {};
+	orders.Poll(&state, sizeof(state), true, true, true);
+	state.rgbButtons[0] = 0x80;
+	orders.Poll(&state, sizeof(state), true, true, true);
+	CHECK(state.rgbButtons[0] == 0x80); // intentional TapControl attack
 	puts("mouse_test: all checks passed");
 	return 0;
 }

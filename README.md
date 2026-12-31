@@ -230,7 +230,7 @@ is not running") a few seconds after a save loads. Check, in this order:
 3. Open `fose.log` in the game folder, next to `Fallout3.exe`. It should have a line ending
    `isometric.dll (00000001 isometric 00000001) loaded correctly`. No `fose.log` at all: FOSE did not
    start. The plugin "reported as incompatible": the game's exe is not 1.7.0.3 (see You need above).
-4. If it loaded, the game folder has an `isometric.log`. Please post it (and `fose.log`) with your report.
+4. Please include `fose.log` with your report. Only Debug builds produce `isometric.log`.
 
 ## Controls
 
@@ -261,6 +261,8 @@ is not running") a few seconds after a save loads. Check, in this order:
 The thin ring round you on your turn is how far the action points you have left will carry you.
 
 ## Settings
+
+See [Camera stabilization](CAMERA.md) for how Classic reduces camera bob and flicker.
 
 `Data\FOSE\Plugins\isometric.ini`: the frame cap (`MaxFPS`, 60: Fallout 3's animations and scripted
 scenes go wrong faster than that, as on a 120 or 240 Hz screen), the view (`View=Trimetric`, Fallout 1 and 2's

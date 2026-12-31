@@ -111,6 +111,7 @@ static std::set<std::pair<void*, UInt32>> Running()
 	return running;
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // Debug ("!glow"): every shader effect in the game's list: its target, shader, whether stopped, age fields.
 void OutlineDump()
 {
@@ -131,6 +132,7 @@ void OutlineDump()
 			*(void**)(e + 0x1C), e[0x24], *(UInt32*)(e + 0x28), *(UInt32*)(e + 0x2C), shader && !IsBadReadPtr(shader, 0x10) ? shader->refID : 0);
 	}
 }
+#endif
 
 // On state changes (combat, highlight key, the thing under the pointer) and five times a second while the
 // mode is on: outlines appear during combat and while holding the highlight key (Alt by default),

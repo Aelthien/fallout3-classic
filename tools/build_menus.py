@@ -45,24 +45,48 @@ def _lights():
 				<x> {44 + i * 21} </x> <y> 4 </y>
 			</image>""" for i in range(12))
 
-def _button(name, label, y):
+def _button(name, label, y, x=BTN_X, width=BTN_W, height=BTN_H, alpha=110):
     return rf"""
 		<rect name="{name}">
-			<locus> &true; </locus>
-			<x> {BTN_X} </x> <y> {y} </y> <width> {BTN_W} </width> <height> {BTN_H} </height>
+			<visible> &true; </visible> <locus> &true; </locus>
+			<x> {x} </x> <y> {y} </y> <width> {width} </width> <height> {height} </height>
 			<image name="frame">
 				<filename> Interface\Isometric\black.dds </filename>
-				<width> {BTN_W} </width> <height> {BTN_H} </height>
+				<width> {width} </width> <height> {height} </height>
 				<systemcolor> &nosystemcolor; </systemcolor>
-				<alpha> 110 </alpha>
+				<alpha> {alpha} </alpha>
 			</image>
 			<image name="over">
 				<filename> Interface\Isometric\white.dds </filename>
-				<width> {BTN_W} </width> <height> {BTN_H} </height>
+				<width> {width} </width> <height> {height} </height>
 				<alpha> 0 </alpha>
 			</image>
 			<text name="label"> <font> 3 </font> <string> {label} </string> <x> 8 </x> <y> 3 </y> </text>
 		</rect>"""
+
+
+def _travel():
+    if GAME != "nv":
+        return ""
+    buttons = _button("Previous", "Prev", 0, 306, 72, 32, 190) + _button("Next", "Next", 0, 382, 72, 32, 190)
+    for i in range(8):
+        buttons += _button(f"Move{i}", "", 36 + 38*i, 0, 206, 34, 190)
+        buttons += _button(f"Teleport{i}", "", 36 + 38*i, 210, 244, 34, 190)
+    return f"""
+  <rect name="ClassicTravel">
+    <id> &noglow_branch; </id> <systemcolor> &hudmain; </systemcolor>
+    <locus> &true; </locus> <visible> &false; </visible>
+    <x> 0 </x> <y> 288 </y> <width> 454 </width> <height> 340 </height>
+    <text name="Title"> <font> 3 </font> <string> Locations </string> <x> 8 </x> <y> 3 </y> </text>
+    {buttons}
+  </rect>
+  <rect name="ClassicEntry">
+    <id> &noglow_branch; </id> <systemcolor> &hudmain; </systemcolor>
+    <locus> &true; </locus> <visible> &false; </visible>
+    <x> 0 </x> <y> 600 </y> <width> 416 </width> <height> 40 </height>
+    {_button("EnterLocation", "Enter Location", 0, 0, 416, 40, 215)}
+  </rect>"""
+
 
 BAR = rf"""
   <!-- isometric mod: the bottom bar (plugin/src/hud.cpp) -->
@@ -465,7 +489,7 @@ def _classic_art():
 
 # file -> list of (text to find, replacement); each must be found exactly once.
 EDITS = {
-    "main/hud_main_menu.xml": [('<rect name="Messages">', BAR.strip("\n") + FP_HINT + QUEST_LOG + AIM + FLOAT + BAR_CLASSIC + AIM_CLASSIC + _head_classic()
+    "main/hud_main_menu.xml": [('<rect name="Messages">', BAR.strip("\n") + _travel() + FP_HINT + QUEST_LOG + AIM + FLOAT + BAR_CLASSIC + AIM_CLASSIC + _head_classic()
                                 + '\n  <rect name="Messages">')],
 }
 

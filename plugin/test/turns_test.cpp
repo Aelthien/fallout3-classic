@@ -88,6 +88,32 @@ int main()
 	CHECK(zSmoothed < 1.00f && zSmoothed > zIn);
 	CHECK(SmoothZoom(1.00f, 1.0002f, 0.016f) == 1.0002f);
 
+	CameraWorldKey city{3, "FEIroncladCity"};
+	CHECK(city.matches(city));
+	CHECK(!city.matches({2, "FEIronclad"}));
+	CHECK(!city.matches({3, nullptr}));
+	CHECK(!city.matches({4, city.editorID}));
+	CHECK(TravelBaseWidth(true, false, 1600, 0) == 6400);
+	CHECK(TravelBaseWidth(true, true, 1600, 2731) == 2731);
+	CHECK(TravelBaseWidth(false, false, 1600, 0) == 1000);
+	CHECK(TravelBaseWidth(false, false, 1500, 0) == 1000);
+	CHECK(TravelBaseWidth(false, false, 2000, 0) == 1000);
+
+	// Overworld -> town preserves zoom. Entering a section snaps immediately.
+	float current = 1.22f, target = 1.45f;
+	ApplyMapExitZoom(true, true, current, target, .78f, 1.45f);
+	CHECK(current == 1.22f && target == 1.45f);
+	ApplyMapExitZoom(true, false, current, target, .78f, 1.45f);
+	CHECK(current == 1.f && target == 1.f);
+	CHECK(kTravelGameplayWidth * current == 1000.f);
+	CHECK(kTravelGameplayWidth * StepZoom(target, .08f, 1.f, .78f, 1.45f) < 1000.f);
+	current = .84f;
+	target = .78f;
+	ApplyMapExitZoom(false, false, current, target, .78f, 1.45f);
+	CHECK(current == .84f && target == .78f);
+	ApplyMapExitZoom(true, false, current, target, .78f, 1.45f);
+	CHECK(current == 1.f && target == 1.f);
+
 	printf("turns_test: all checks passed\n");
 	if (mouse_test()) return 1;
 	return nav_test();

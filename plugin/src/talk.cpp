@@ -53,6 +53,7 @@ static bool Pointer(float* x, float* y)
 	return true;
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // The text of the topic under the pointer: the list item the game marks "mouseover".
 static std::string HoveredTopic(Tile* branch)
 {
@@ -102,6 +103,7 @@ static void ChoiceTick(Tile* branch)
 	std::string topic = pressed && branch ? HoveredTopic(branch) : "";
 	if (!topic.empty()) Log("talk: chose \"%.100s\"", topic.c_str());
 }
+#endif
 
 void TalkTick()
 {
@@ -111,17 +113,21 @@ void TalkTick()
 	UInt8* menu = g_iso && MenuVisible(kMenuType_Dialog) ? (UInt8*)InterfaceManager::GetMenuByType(kMenuType_Dialog) : nullptr;
 	TESObjectREFR* partner = menu && !IsBadReadPtr(menu, 0x84) ? *(TESObjectREFR**)(menu + 0x80) : nullptr;
 	if (partner && (IsBadReadPtr(partner, 0x60) || !partner->baseForm)) partner = nullptr;
+#ifdef CLASSIC_DIAGNOSTICS
 	// What the NPC says: the reply text (DM_SpeakerText of the dialogue menu), logged when it changes,
 	// so that tests can see a conversation move on.
 	static std::string said;
+#endif
 	Tile* root = menu ? (Tile*)((Menu*)menu)->GN(tileMenu, tile) : nullptr;
 	Tile* branch = root ? root->GetChild("NOGLOW_BRANCH") : nullptr;
+#ifdef CLASSIC_DIAGNOSTICS
 	Tile* reply = branch ? branch->GetChild("DM_SpeakerText") : nullptr;
 	Tile::Value* text = reply ? reply->GetValue(kTileValue_string) : nullptr;
 	std::string now = text && text->str ? text->str : "";
 	if (now != said && !now.empty()) Log("talk: says \"%.100s\"", now.c_str());
 	said = now;
 	ChoiceTick(branch);
+#endif
 	// The Fallout 1-style add-on's console under the head has a screen about 990 wide: the game's text box
 	// (1080; the reply and the replies are laid out from it) is narrowed to fit it while the head is up.
 	if (Tile* back = branch ? branch->GetChild("DM_TextBackground") : nullptr)

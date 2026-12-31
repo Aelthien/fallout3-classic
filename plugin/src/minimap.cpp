@@ -364,6 +364,7 @@ bool MinimapBuild(float width, float height, float yaw, std::vector<RingVertex>&
 	return true;
 }
 
+#ifdef CLASSIC_DIAGNOSTICS
 // "!questdbg": what the quest target reading sees, for checking its layout in a game.
 void MinimapDebugQuest()
 {
@@ -397,3 +398,4 @@ void MinimapDebugQuest()
 	for (const Blip& b : g_blips) ++counts[b.kind];
 	Log("questdbg: blips: %d people, %d foes, %d doors, %d places; %zu targets", counts[0], counts[1], counts[2], counts[3], g_targets.size());
 }
+#endif

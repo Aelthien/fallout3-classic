@@ -27,10 +27,14 @@ set(FOSE_SRC
 )
 
 # Pure-logic self-check: built first and run; a failed check fails the build.
+add_executable(travel_view_test test/travel_view_test.cpp)
+target_compile_options(travel_view_test PRIVATE /UNDEBUG)
+add_custom_command(TARGET travel_view_test POST_BUILD COMMAND travel_view_test)
 add_executable(turns_test test/turns_test.cpp test/nav_test.cpp test/mouse_test.cpp)
 add_custom_command(TARGET turns_test POST_BUILD COMMAND turns_test)
 
-set(PLUGIN_SRC src/main.cpp src/screen.cpp src/minimap.cpp src/watch.cpp src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp src/version.rc)
+add_compile_definitions("$<$<CONFIG:Debug>:CLASSIC_DIAGNOSTICS>")
+set(PLUGIN_SRC src/main.cpp src/screen.cpp src/minimap.cpp "$<$<CONFIG:Debug>:src/watch.cpp>" src/combat.cpp src/explore.cpp src/ray.cpp src/skin.cpp src/hud.cpp src/outline.cpp src/talk.cpp src/version.rc)
 if(EXISTS "${FOSE_ROOT}/fose/fose/GameAPI.cpp")
 add_library(isometric SHARED ${PLUGIN_SRC} ${FOSE_SRC})
 add_dependencies(isometric turns_test)
@@ -78,7 +82,7 @@ set(XNVSE_SRC
     ${XNVSE_ROOT}/common/IDataStream.cpp
 )
 add_library(isometric_nv SHARED src/input_nv.cpp ${PLUGIN_SRC} ${XNVSE_SRC})
-add_dependencies(isometric_nv turns_test)
+add_dependencies(isometric_nv turns_test travel_view_test)
 target_include_directories(isometric_nv PRIVATE nv/shim src ${XNVSE_ROOT} ${XNVSE_ROOT}/nvse)
 target_compile_definitions(isometric_nv PRIVATE
     GAME_NV
