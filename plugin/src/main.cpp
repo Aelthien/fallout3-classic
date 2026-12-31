@@ -12,6 +12,7 @@
 #include "fose_common/SafeWrite.h"
 #ifdef GAME_NV
 #include "fose/GameData.h"
+#include "nvse/GameProcess.h"
 #endif
 #include <algorithm>
 #include <cstdarg>
@@ -37,12 +38,33 @@ static_assert(sizeof(ClassicCamera) == 24, "Classic camera message v1");
 static NVSEMessagingInterface* g_messages;
 static PluginHandle g_handle;
 static bool g_reloaded;
-static bool g_npcTest = false;
-static bool g_npcTogglePending = false;
+static bool g_proxyActive = false;
 static bool g_showNav = false, g_navTogglePending = false;
-static UInt32 g_testActor = 0;
-static UInt32 g_spawnedActor = 0; // independent of selection
-static constexpr UInt32 kTestBase = 0x00108C48; // FalloutNV.esm TestMaleNVPGSimple
+static NVSESerializationInterface* g_save;
+struct ProxyRecord { UInt32 actor, base, ownedFlags; };
+static ProxyRecord g_proxy = {}, g_beforeLoad = {};
+static NavPoint g_focus = {};
+static bool g_loading, g_failed, g_relocating;
+static void UpdateProxy();
+static void SaveProxy(void*)
+{
+	if (g_proxy.actor) g_save->WriteRecord('CPRX', 1, &g_proxy, sizeof g_proxy);
+}
+
+static void LoadProxy(void*)
+{
+	UInt32 type, version, length;
+	while (g_save->GetNextRecordInfo(&type, &version, &length))
+	{
+		if (type != 'CPRX' || version != 1 || length != sizeof(ProxyRecord)) continue;
+		ProxyRecord saved{};
+		if (g_save->ReadRecordData(&saved, length) != length ||
+			!g_save->ResolveRefID(saved.actor, &g_proxy.actor) ||
+			!g_save->ResolveRefID(saved.base, &g_proxy.base))
+			g_failed = true;
+		g_proxy.ownedFlags = saved.ownedFlags;
+	}
+}
 // Copy only IDs and coordinates out of the camera hook.
 struct NpcOrder { UInt32 actor, cell; NavPoint point; };
 static NpcOrder g_order = {};
@@ -52,13 +74,23 @@ static void OnNVSE(NVSEMessagingInterface::Message* InMessage)
 	if (InMessage->type == NVSEMessagingInterface::kMessage_PreLoadGame ||
 		InMessage->type == NVSEMessagingInterface::kMessage_NewGame)
 	{
-		g_npcTest = g_npcTogglePending = false;
+		g_loading = InMessage->type == NVSEMessagingInterface::kMessage_PreLoadGame;
+		if (g_loading) g_beforeLoad = g_proxy;
+		g_proxyActive = g_failed = g_relocating = false;
 		g_showNav = g_navTogglePending = false;
-		g_testActor = g_spawnedActor = 0;
+		g_proxy = {};
 		g_order = {};
 	}
-	if (InMessage->type == NVSEMessagingInterface::kMessage_MainGameLoop && g_order.actor)
-		RunNpcOrder();
+	if (InMessage->type == NVSEMessagingInterface::kMessage_PostLoadGame)
+	{
+		if (g_loading && !InMessage->data) { g_proxy = g_beforeLoad; g_failed = false; }
+		g_loading = false;
+	}
+	if (InMessage->type == NVSEMessagingInterface::kMessage_MainGameLoop && !g_loading)
+	{
+		UpdateProxy();
+		if (g_order.actor) RunNpcOrder();
+	}
 	if (InMessage->type == NVSEMessagingInterface::kMessage_PostLoad)
 		g_reloaded = GetModuleHandleA("NewVegasReloaded.dll") != nullptr;
 }
@@ -793,87 +825,170 @@ static void NpcStatus(const char* message)
 	HudLog(message);
 	if (FILE* file = fopen((g_gameDir + "ClassicCamera.log").c_str(), "a"))
 	{
-		fprintf(file, "NPC test active=%d selected=%08X spawned=%08X %s\n",
-			g_npcTest, g_testActor, g_spawnedActor, message);
+		fprintf(file, "Player NPC active=%d ref=%08X base=%08X %s\n",
+			g_proxyActive, g_proxy.actor, g_proxy.base, message);
 		fclose(file);
 	}
 }
 
-static const char* SpawnTestActor(PlayerCharacter* player)
+static Actor* ProxyActor()
 {
-	auto base = LookupFormByID(kTestBase);
-	if (!base || base->typeID != kFormType_TESNPC) return "NPC base 00108C48 missing. Home exits.";
-	// PlaceAtMe uses the player's exact position for the first actor. Find
-	// ground to either side in camera space before creating the reference.
-	float at[3];
-	const float down[3] = { 0, 0, -1 };
-	bool found = false;
-	for (float angle : { 0.f, 180.f, 90.f, -90.f })
-	{
-		float yaw = (g_isoYaw + angle) * 3.14159265f / 180;
-		float from[3] = { player->posX + 128 * cosf(yaw), player->posY - 128 * sinf(yaw), player->posZ + 80 };
-		if (PickSurface(player->parentCell, from, down, from[2], at) && fabsf(at[2] - player->posZ) < 64)
-		{
-			found = true;
-			break;
-		}
-	}
-	if (!found) return "No nearby ground. Select an NPC or exit with Home.";
-	using PlaceAtMe = TESObjectREFR* (__cdecl*)(TESObjectREFR*, TESForm*, int, int, int, float);
-	auto actor = ((PlaceAtMe)0x005C4B30)(player, base, 1, 0, 0, 1.f);
-	if (!actor || actor == player || actor->typeID != kFormType_Character || actor->baseForm != base || !actor->refID)
-		return "PlaceAtMe failed. Select an NPC or exit with Home.";
-	((void (__thiscall*)(TESForm*))0x00484490)(actor); // TESForm::SetTemporary
-	g_spawnedActor = g_testActor = actor->refID;
-	at[2] += 4;
-	for (int i = 0; i < 3; ++i)
-	{
-		char line[64];
-		sprintf_s(line, "SetPos %c %.2f", "xyz"[i], at[i]);
-		RunConsoleLine(line, actor);
-	}
-	return "Test NPC selected. Click ground to move. Home exits.";
+	auto form = g_proxy.actor ? LookupFormByID(g_proxy.actor) : nullptr;
+	if (!form || form->typeID != kFormType_Character || form->IsDeleted()) return nullptr;
+	auto actor = static_cast<Actor*>(form);
+	return actor != PlayerCharacter::GetSingleton() && actor->baseForm &&
+		actor->baseForm->refID == g_proxy.base && actor->baseForm->typeID == kFormType_TESNPC ? actor : nullptr;
 }
 
-// Resolve temporary references from live game lists too. A visible actor
-// selected by ExploreHover may not have an entry in the global form table.
-static TESObjectREFR* TestActor(UInt32 id)
+static ExtraDataList* CopyWornData(ExtraContainerChanges::EntryData* entry)
 {
-	if (!id) return nullptr;
-	auto form = LookupFormByID(id);
-	if (form && form->typeID == kFormType_Character) return (TESObjectREFR*)form;
-	for (auto cell : ExploreCells())
-		for (auto it = cell->objectList.Begin(); !it.End(); ++it)
-			if (auto ref = it.Get(); ref && ref->refID == id && ref->typeID == kFormType_Character)
-				return ref;
-	for (auto ref : NearbyActors())
-		if (ref->refID == id && ref->typeID == kFormType_Character) return ref;
+	for (auto it = entry->extendData->Begin(); !it.End(); ++it)
+	{
+		auto worn = it.Get();
+		if (!worn || !worn->IsWorn()) continue;
+		auto health = static_cast<ExtraHealth*>(worn->GetByType(kExtraData_Health));
+		auto mods = static_cast<ExtraWeaponModFlags*>(worn->GetByType(kExtraData_WeaponModFlags));
+		if (!health && !mods) break;
+		auto result = ExtraDataList::Create();
+		if (health)
+		{
+			auto copy = ExtraHealth::Create();
+			copy->health = health->health;
+			result->Add(copy);
+		}
+		if (mods)
+		{
+			auto copy = ExtraWeaponModFlags::Create();
+			copy->flags = mods->flags;
+			result->Add(copy);
+		}
+		return result;
+	}
 	return nullptr;
 }
 
-static void RemoveTestActor()
+static Actor* SpawnProxy(PlayerCharacter* player)
 {
-	if (!g_spawnedActor) return;
-	auto actor = TestActor(g_spawnedActor);
-	g_spawnedActor = 0;
-	if (!actor || actor->typeID != kFormType_Character || !actor->IsTemporary() ||
-		!actor->baseForm || actor->baseForm->refID != kTestBase) return;
-	RunConsoleLine("Disable", actor);
-	RunConsoleLine("MarkForDelete", actor);
+	if (!player->baseForm || player->baseForm->typeID != kFormType_TESNPC) return nullptr;
+	auto base = player->baseForm->CloneForm();
+	if (!base || !base->refID || base == player->baseForm) return nullptr;
+	using PlaceAtMe = TESObjectREFR* (__cdecl*)(TESObjectREFR*, TESForm*, int, int, int, float);
+	auto ref = ((PlaceAtMe)0x005C4B30)(player, base, 1, 0, 0, 1.f);
+	if (!ref || ref == player || ref->typeID != kFormType_Character || ref->baseForm != base || !ref->refID)
+		return nullptr;
+	auto actor = static_cast<Actor*>(ref);
+	actor->SetQuestItem(true); // Persistent reference, including while its cell is unloaded.
+	g_proxy.actor = actor->refID;
+	g_proxy.base = base->refID;
+	actor->rotZ = player->rotZ;
+
+	// Copy base values once so equipped effects aren't counted twice.
+	using SetAV = void (__thiscall*)(Actor*, UInt32, float);
+	auto copy = [&](UInt32 av) {
+		((SetAV)0x00880700)(actor, av, player->avOwner.Fn_01(av));
+	};
+	for (UInt32 av = eActorVal_SpecialStart; av <= eActorVal_SpecialEnd; ++av) copy(av);
+	for (UInt32 av = eActorVal_SkillsStart; av <= eActorVal_SkillsEnd; ++av) copy(av);
+	copy(eActorVal_ActionPoints);
+	copy(eActorVal_Health);
+	// Each item belongs to the NPC. Never share the player's extra data lists.
+	if (auto ammo = player->baseProcess ? player->baseProcess->GetAmmoInfo() : nullptr)
+		if (ammo->ammo && ammo->count) actor->AddItem(ammo->ammo, nullptr, ammo->count);
+	for (auto entry : player->GetEquippedEntryDataList())
+	{
+		auto item = entry->type;
+		if (!item || (!item->IsWeapon() && item->typeID != kFormType_TESObjectARMO)) continue;
+		actor->AddItem(item, CopyWornData(entry), 1);
+		actor->EquipItem(item);
+	}
+	return actor;
 }
 
-static void NpcClick(PlayerCharacter* player, TESObjectREFR* hover, const float* ground)
+static void GhostPlayer(PlayerCharacter* player, bool hide)
 {
-	if (hover && hover != player && hover->typeID == kFormType_Character && !Condition("GetDead", hover))
+	using Flag = void (__thiscall*)(PlayerCharacter*, bool);
+	auto ghost = (Flag)0x008ACF10;
+	auto collisionDisabled = (Flag)0x00693EF0;
+	if (hide)
 	{
+		if (!player->extraDataList.HasType(kExtraData_Ghost)) { ghost(player, true); g_proxy.ownedFlags |= 1; }
+		if (!(player->flags & 0x10)) { collisionDisabled(player, true); g_proxy.ownedFlags |= 2; }
+	}
+	else
+	{
+		if (g_proxy.ownedFlags & 1) ghost(player, false);
+		if (g_proxy.ownedFlags & 2) collisionDisabled(player, false);
+	}
+	using GetNode = UInt8* (__thiscall*)(PlayerCharacter*, bool);
+	for (int i = 0; i < 2; ++i)
+	{
+		auto node = ((GetNode)0x00950BB0)(player, i != 0);
+		if (!node) continue;
+		auto& flags = *(UInt32*)(node + 0x30);
+		if (hide && !(flags & 1)) { flags |= 1; g_proxy.ownedFlags |= 4u << i; }
+		if (!hide && (g_proxy.ownedFlags & (4u << i))) flags &= ~1u;
+	}
+	if (!hide) g_proxy.ownedFlags = 0;
+}
+
+static void UpdateProxy()
+{
+	auto player = PlayerCharacter::GetSingleton();
+	if (!player || !player->parentCell || MenuMode() || MenuVisible(kMenuType_Start) ||
+		MenuVisible(kMenuType_Loading)) return;
+	if (!g_iso || OnTravelMap(player) || !g_save || g_failed)
+	{
+		if (g_proxyActive || g_proxy.ownedFlags) GhostPlayer(player, false);
+		g_proxyActive = false;
 		g_order = {};
-		g_testActor = hover->refID;
-		NpcStatus((std::string("Selected ") + RefName(hover) + ". Click ground to move.").c_str());
 		return;
 	}
-	if (!g_testActor) { NpcStatus("Click a nearby living NPC first."); return; }
+	if (!player->actorMover || !SceneNode(player)) return;
+	auto actor = g_proxy.actor ? ProxyActor() : SpawnProxy(player);
+	if (!actor)
+	{
+		g_failed = true;
+		GhostPlayer(player, false);
+		g_proxyActive = false;
+		NpcStatus("Player NPC unavailable. Keeping player controls.");
+		return;
+	}
+	// Bring the same reference through doors and back from the travel map.
+	auto cell = player->parentCell;
+	if (!actor->parentCell || (actor->parentCell != cell &&
+		(!cell->worldSpace || actor->parentCell->worldSpace != cell->worldSpace)) ||
+		(!g_proxyActive && hypotf(actor->posX - player->posX, actor->posY - player->posY) > 512))
+	{
+		if (g_proxyActive || g_proxy.ownedFlags) GhostPlayer(player, false);
+		g_proxyActive = false;
+		g_order = {};
+		if (!g_relocating)
+		{
+			using MoveToMarker = void (__cdecl*)(TESObjectREFR*, TESObjectREFR*, float, float, float);
+			((MoveToMarker)0x005CCB20)(actor, player, 0, 0, 0);
+			g_relocating = true;
+		}
+		return;
+	}
+	g_relocating = false;
+	if (!SceneNode(actor))
+	{
+		if (g_proxyActive || g_proxy.ownedFlags) GhostPlayer(player, false);
+		g_proxyActive = false;
+		return;
+	}
+	if (!g_proxyActive) NpcStatus("Player NPC ready. Click ground to move.");
+	g_focus = {actor->posX, actor->posY, actor->posZ};
+	GhostPlayer(player, true);
+	g_proxyActive = true;
+	using Move = bool (__thiscall*)(ActorMover*, const NavPoint*);
+	((Move)0x009DF010)(player->actorMover, &g_focus);
+}
+
+static void NpcClick(PlayerCharacter* player, const float* ground)
+{
 	if (!ground) { NpcStatus("Click visible ground."); return; }
-	g_order = { g_testActor, player->parentCell->refID, { ground[0], ground[1], ground[2] } };
+	g_order = { g_proxy.actor, player->parentCell->refID, { ground[0], ground[1], ground[2] } };
 }
 
 static void RunNpcOrder()
@@ -881,12 +996,12 @@ static void RunNpcOrder()
 	const auto order = g_order;
 	g_order = {};
 	auto player = PlayerCharacter::GetSingleton();
-	if (!g_npcTest || !g_iso || order.actor != g_testActor || !player || !player->parentCell ||
+	if (!g_proxyActive || !g_iso || order.actor != g_proxy.actor || !player || !player->parentCell ||
 		player->parentCell->refID != order.cell || MenuMode() || OnTravelMap(player) || CombatWalkBudget() >= 0) return;
-	auto actor = TestActor(g_testActor);
+	auto actor = ProxyActor();
 	if (!actor || actor == player || !SceneNode(actor))
 	{
-		NpcStatus(g_testActor ? "Selected NPC not loaded. Retry or select another." : "Click a nearby living NPC first.");
+		NpcStatus("Player NPC is not loaded.");
 		return;
 	}
 	if (!actor->parentCell)
@@ -900,13 +1015,12 @@ static void RunNpcOrder()
 	else if (actor->parentCell != player->parentCell && (!player->parentCell->worldSpace ||
 		actor->parentCell->worldSpace != player->parentCell->worldSpace))
 	{
-		NpcStatus("Selected NPC is in another area.");
+		NpcStatus("Player NPC is in another area.");
 		return;
 	}
 	if (Condition("GetDead", actor))
 	{
-		NpcStatus("Selected NPC is dead.");
-		g_testActor = 0;
+		NpcStatus("Player NPC is dead.");
 		return;
 	}
 	bool startOnMesh = false, goalOnMesh = false;
@@ -972,7 +1086,7 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 	const bool town = InTravelTown(player);
 	if (town) ClearGoal();
 #ifdef GAME_NV
-	if (g_npcTest) ClearGoal();
+	if (g_proxyActive) ClearGoal();
 	else
 #endif
 	if (!town && budget != 0 && GetForegroundWindow() == g_hwnd)
@@ -1042,14 +1156,13 @@ static void MouseWalk(PlayerCharacter* player, const float* camPos, const float*
 		if (HudMouse((float)cursor.x, (float)cursor.y, (float)client.bottom, pressed)
 			|| (!town && MinimapContains((float)cursor.x, (float)cursor.y, (float)client.right, (float)client.bottom))) down = pressed = false;
 #ifdef GAME_NV
-		if (g_npcTest)
+		if (g_proxyActive && budget < 0 && !map)
 		{
 			holdWalk = false;
-			if (pressed && budget < 0 && !map)
+			if (pressed)
 			{
-				auto hover = ExploreHover(origin, dir, cutZ, onSurface ? hit : nullptr);
 				if (onSurface) aim();
-				NpcClick(player, hover, onSurface ? ground : nullptr);
+				NpcClick(player, onSurface ? ground : nullptr);
 			}
 			return;
 		}
@@ -1627,6 +1740,18 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 		followZ = !followedAt || fabsf(player->posZ - followZ) > 300 ? player->posZ : followZ + (player->posZ - followZ) * step;
 		followedAt = nowMs;
 		pos[2] = followZ + kTargetHeight - dir[2] * back;
+#ifdef GAME_NV
+		// The ghost follows this same ground point. Never integrate the camera
+		// offset back into player position or the view drifts every frame.
+		if (g_proxyActive && !map)
+		{
+			// The game may unhide the third-person model after the main loop.
+			if (auto root = SceneNode(player)) *(UInt32*)(root + 0x30) |= 1;
+			pos[0] = g_focus.x - dir[0] * back;
+			pos[1] = g_focus.y - dir[1] * back;
+			pos[2] = g_focus.z - dir[2] * back;
+		}
+#endif
 		for (int i = 0; i < 3; ++i) g_isoCamPos[i] = pos[i];
 		g_isoCutZ = player->posZ + g_isoCutHeight;
 		g_ghostFloorZ = player->posZ + 8;
@@ -1674,7 +1799,7 @@ static void __fastcall CameraNodeUpdateHook(UInt8* node, void*, void* updateData
 #ifdef GAME_NV
 			if (g_reloaded)
 			{
-				ClassicCamera focus = { player->posX, player->posY, followZ + kTargetHeight, g_isoOrthoWidth, back, nullptr };
+				ClassicCamera focus = { pos[0] + dir[0]*back, pos[1] + dir[1]*back, pos[2] + dir[2]*back, g_isoOrthoWidth, back, nullptr };
 				g_messages->Dispatch(g_handle, 0x49534F31, &focus, sizeof(focus), "NewVegasReloaded");
 				g_reloadedPass = focus.pass;
 			}
@@ -3841,7 +3966,7 @@ static void ModeTick()
 #ifdef GAME_NV
 	static bool forwardBlocked = false;
 	bool town = townView && g_iso;
-	// Keep short Home presses between timer ticks. Ignore keyboard repeat.
+	// Keep short End presses between timer ticks. Ignore keyboard repeat.
 	static TESObjectCELL* reportedCell = nullptr;
 	if (g_navTogglePending && focused && inGame && !MenuMode())
 	{
@@ -3862,36 +3987,14 @@ static void ModeTick()
 		NpcStatus(count ? status : "Navmesh on. No nearby triangles loaded.");
 	}
 	g_navTogglePending = false;
-	bool toggleTest = g_npcTogglePending && focused;
-	g_npcTogglePending = false;
-	if (toggleTest || g_npcTest)
-	{
-		const char* blocked = !inGame || !g_iso ? "NPC test requires isometric gameplay." :
-			OnTravelMap(player) ? "Enter a section before starting the NPC test." :
-			CombatWalkBudget() >= 0 ? "NPC test unavailable during combat." : nullptr;
-		if (toggleTest && !g_npcTest && (blocked || MenuMode()))
-			NpcStatus(blocked ? blocked : "Close menus before starting the NPC test.");
-		else if (toggleTest || blocked)
-		{
-			g_order = {};
-			g_npcTest = !g_npcTest;
-			g_testActor = 0;
-			ClearGoal();
-			g_wantForward = false;
-			SetForward(false);
-			if (g_npcTest) NpcStatus(SpawnTestActor(player));
-			else if (inGame) NpcStatus(blocked ? blocked : "NPC test off.");
-		}
-	}
-	if (!g_npcTest && inGame && g_spawnedActor) RemoveTestActor();
 	static bool autoBlocked = false;
-	if (autoBlocked != g_npcTest)
+	if (autoBlocked != g_proxyActive)
 	{
-		RunConsoleLine(g_npcTest ? "DisableControl 11" PLAYER_ONLY : "EnableControl 11");
-		autoBlocked = g_npcTest;
+		RunConsoleLine(g_proxyActive ? "DisableControl 11" PLAYER_ONLY : "EnableControl 11");
+		autoBlocked = g_proxyActive;
 	}
-	if (g_npcTest) *((UInt8*)player + 0x652) = 0; // PlayerCharacter::autoMove
-	bool block = town || g_npcTest;
+	if (inGame && g_proxyActive) *((UInt8*)player + 0x652) = 0; // PlayerCharacter::autoMove
+	bool block = town || g_proxyActive;
 	if (block != forwardBlocked)
 	{
 		RunConsoleLine(block ? "DisableControl 0" PLAYER_ONLY : "EnableControl 0");
@@ -5069,7 +5172,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wp)) ClearMouseInput();
 	if (msg == WM_KEYDOWN && !(lp & (1L << 30)))
 	{
-		if (wp == VK_HOME) g_npcTogglePending = true;
 		if (wp == VK_END) g_navTogglePending = true;
 	}
 	RecordButton(msg, wp);
@@ -5281,7 +5383,17 @@ __declspec(dllexport) bool SE_PLUGIN(Load)(const SE_INTERFACE* se)
 	InstallMenuPointer();
 	g_handle = se->GetPluginHandle();
 	g_messages = static_cast<NVSEMessagingInterface*>(se->QueryInterface(kInterface_Messaging));
-	if (g_messages) g_messages->RegisterListener(g_handle, "NVSE", OnNVSE);
+	if (g_messages && g_messages->RegisterListener(g_handle, "NVSE", OnNVSE))
+	{
+		g_save = static_cast<NVSESerializationInterface*>(se->QueryInterface(kInterface_Serialization));
+		if (g_save)
+		{
+			// Private co-save key for this installation. No script commands.
+			se->SetOpcodeBase(0x30EF);
+			g_save->SetSaveCallback(g_handle, SaveProxy);
+			g_save->SetLoadCallback(g_handle, LoadProxy);
+		}
+	}
 #endif
 	CloseHandle(CreateThread(nullptr, 0, HookWindowThread, nullptr, 0, nullptr));
 	return true;
